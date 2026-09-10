@@ -58,6 +58,29 @@ test("desktop controller accepts a matching managed daemon after a compatible ru
   });
 });
 
+test("desktop controller accepts client-derived initialize user agents", async () => {
+  await withControlSocket(async (socketPath) => {
+    const controller = fakeController(socketPath, {
+      onRequest(message, socket) {
+        respondToHandshake(message, socket, {
+          userAgent: "wakefield-controller/0.153.4 (Mac OS 26.6.2; arm64) Apple_Terminal/470.2 (wakefield-controller; 0.1.0)"
+        });
+      }
+    });
+    await controller.connect();
+    assert.equal(controller.remoteControlStatus.status, "connected");
+    controller.disconnect();
+  });
+});
+
+test("desktop protocol validation still rejects malformed or unsupported platforms", () => {
+  const controller = new CodexDesktopController({ ensureDaemon: false });
+  const valid = { userAgent: "client/1.0", platformFamily: "unix", platformOs: "macos" };
+  for (const response of [null, { ...valid, userAgent: "" }, { ...valid, platformFamily: "windows" }, { ...valid, platformOs: "linux" }]) {
+    assert.throws(() => controller.assertDesktopProtocol(response), { code: "desktop-protocol-mismatch" });
+  }
+});
+
 test("desktop controller recovers a stale control socket by starting the managed daemon", async () => {
   await withControlSocket(async (socketPath) => {
     const version = "0.147.0-alpha.1.2";
@@ -520,10 +543,10 @@ function fakeController(socketPath, {
   });
 }
 
-function respondToHandshake(message, socket, { version = "0.146.0-alpha.9.2" } = {}) {
+function respondToHandshake(message, socket, { version = "0.146.0-alpha.9.2", userAgent = `Codex Desktop/${version} (Mac OS 26.5; arm64)` } = {}) {
   if (message.method === "initialize") {
     respond(socket, message, {
-      userAgent: `Codex Desktop/${version} (Mac OS 26.5; arm64)`,
+      userAgent,
       codexHome: "/tmp/codex",
       platformFamily: "unix",
       platformOs: "macos"

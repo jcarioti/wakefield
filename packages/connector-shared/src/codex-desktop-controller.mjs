@@ -101,7 +101,7 @@ export class CodexDesktopController {
         capabilities: { experimentalApi: true }
       });
       this.notify("initialized", {});
-      if (this.requireDesktopOwnership) this.assertDesktopProtocol(this.initializeResult, this.daemonInfo);
+      if (this.requireDesktopOwnership) this.assertDesktopProtocol(this.initializeResult);
       await this.readRemoteControlStatus();
       if (this.requireRemoteControlConnected && this.remoteControlStatus?.status !== "connected") {
         throw this.desktopAttachmentError();
@@ -252,11 +252,12 @@ export class CodexDesktopController {
     }
   }
 
-  assertDesktopProtocol(initializeResult, daemonInfo) {
-    const expectedAgent = `Codex Desktop/${daemonInfo.appServerVersion}`;
+  assertDesktopProtocol(initializeResult) {
+    // initialize.userAgent includes the connecting client's name, not a stable
+    // Desktop identity. Daemon ownership/version checks happen separately;
+    // subsequent protocol requests establish the capabilities we actually use.
     if (
-      typeof initializeResult?.userAgent !== "string" ||
-      !initializeResult.userAgent.startsWith(expectedAgent) ||
+      !nonEmpty(initializeResult?.userAgent) ||
       initializeResult?.platformFamily !== "unix" ||
       initializeResult?.platformOs !== "macos"
     ) {
