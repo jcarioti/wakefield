@@ -386,7 +386,7 @@ test("Wakefield MCP tools can manage duties and wakeups", async () => {
   assert.equal(wakeupResult.ok, true);
   assert.equal(wakeupResult.wakeups[0].id, "morning-ops");
   assert.deepEqual(wakeupResult.wakeups[0].dutyIds, ["morning-check"]);
-  assert.equal(wakeupResult.wakeups[0].dispatchMode, "desktop-controller");
+  assert.equal(wakeupResult.wakeups[0].dispatchMode, "auto");
 
   const status = await callMcpTool(server, "wakefield_scheduler_status", {
     now: "2026-06-20T15:00:00.000Z"
@@ -980,7 +980,7 @@ test("runSetup gives clone installs a one-command idempotent setup path", async 
   assert.match(first.actions.find((action) => action.id === "install-base-skills").detail, /Wakefield skill\(s\)/);
   assert.equal(first.actions.find((action) => action.id === "install-memory-mcp").status, "applied");
   assert.equal(first.actions.find((action) => action.id === "enable-service").detail, "9 minute interval");
-  assert.equal(first.actions.find((action) => action.id === "enable-external-dispatch").detail, "desktop-controller, limit 2");
+  assert.equal(first.actions.find((action) => action.id === "enable-external-dispatch").detail, "auto, limit 2");
 
   const agent = await loadAgent(null, home);
   assert.equal(agent.name, "First Run");
@@ -1640,11 +1640,11 @@ test("managed connectors initialize local configs and install MCP entries for Di
       home,
       agent
     });
-    assert.equal(imessageMigration.action, "migrate-desktop-controller");
+    assert.equal(imessageMigration.action, "migrate-app-follower");
     assert.equal(imessageMigration.changed, true);
     const migratedImessageConfig = JSON.parse(await fs.readFile(imessage.configPath, "utf8"));
-    assert.equal(migratedImessageConfig.targets[0].routeMode, "desktop-controller");
-    assert.equal(migratedImessageConfig.codex.desktopController.requireDesktopOwnership, true);
+    assert.equal(migratedImessageConfig.targets[0].routeMode, "follower-auto");
+    assert.equal(migratedImessageConfig.codex.deepLinkWake.enabled, true);
     assert.equal(migratedImessageConfig.codex.appServer, undefined);
     assert.equal(migratedImessageConfig.imessage.spectrum.projectUsersCache.total, 1);
 
@@ -2980,30 +2980,33 @@ test("external inbox dispatch can dry-run or deliver pending messages through th
   let startParams = null;
   const delivered = await dispatchExternalMessage(profile, {
     id: ingested.message.id,
-    mode: "desktop-controller",
+    mode: "auto",
     client: {
-      async routeTextToThread(params) {
+      async steerThreadFollowerTurn() {
+        throw new Error("no active turn");
+      },
+      async startThreadFollowerTurn(params) {
         startParams = params;
-        calls.push(["start-desktop", params.threadId, params.cwd, params.text]);
-        return { action: "start-desktop", turnId: "turn-123" };
-      }
+        calls.push(["start", params.conversationId, params.cwd, params.text]);
+        return { turnId: "turn-123" };
+      },
+      disconnect() {}
     },
     now: new Date("2026-06-14T16:30:00Z")
   });
 
   assert.equal(delivered.ok, true);
   assert.equal(delivered.status, "delivered");
-  assert.equal(delivered.dispatch.action, "start-desktop");
+  assert.equal(delivered.dispatch.action, "start");
   assert.equal(delivered.dispatch.turnId, "turn-123");
-  assert.equal(calls[0][0], "start-desktop");
+  assert.equal(calls[0][0], "start");
   assert.equal(calls[0][1], "thread-dispatch");
   assert.equal(calls[0][2], "/tmp/dispatcher");
   assert.match(calls[0][3], /Are you around/);
   assert.deepEqual(delivered.route.permissions, { mode: "full-access" });
   assert.deepEqual(startParams.permissions, { mode: "full-access" });
-  assert.equal(startParams.serviceTier, null);
   assert.deepEqual(await listExternalMessages(profile), []);
-  assert.equal((await listExternalMessages(profile, { status: "delivered" }))[0].statusReason, "Codex start-desktop");
+  assert.equal((await listExternalMessages(profile, { status: "delivered" }))[0].statusReason, "Codex start");
 });
 
 test("Codex IPC routing deep-link wakes missing follower clients", async () => {
@@ -4036,6 +4039,77 @@ test("wakeups bundle multiple duties into one scheduled turn", async () => {
   assert.equal(after.wakeups[0].due, false);
 });
 
+test("shared app-server dispatch applies to automatic wakeups and preserves the schedule", async () => {
+  const home = await tempHome();
+  const profile = await initAgent({
+    name: "Shared Runtime",
+    soul: "",
+    home,
+    threadId: "thread-shared-runtime",
+    cwd: "/tmp/shared-runtime"
+  });
+  await configureService({ home, wakeupDispatchMode: "app-server" });
+  await configureWakeup("first", { home, wakeTimes: ["05:00"], dispatchMode: "ipc" });
+  await configureWakeup("second", { home, wakeTimes: ["06:00"], dispatchMode: "auto" });
+  await configureWakeup("preview", { home, wakeTimes: ["07:00"], dispatchMode: "dry-run" });
+
+  const now = new Date(2026, 6, 10, 8, 0, 0);
+  const calls = [];
+  const dispatchClient = {
+    async routeTextToThread(params) {
+      assert.equal(params.threadId, profile.threadId);
+      calls.push(params.text);
+      if (calls.length > 1) {
+        throw Object.assign(new Error("Codex has an active turn."), { code: "active-turn-pending" });
+      }
+      return { action: "start-desktop", turnId: "shared-turn" };
+    }
+  };
+  const result = await runDueDuties(profile, { home, now, dispatchClient });
+  assert.deepEqual(result.results.map(({ status }) => status), ["delivered", "deferred", "dry-run"]);
+  assert.equal(result.results[0].dispatch.mode, "app-server");
+  assert.equal(calls.length, 2);
+
+  const status = await serviceStatus({ home, now });
+  assert.equal(status.wakeupDispatchMode, "app-server");
+  assert.deepEqual(status.duties.items.map(({ id, due }) => [id, due]), [
+    ["first", false], ["second", true], ["preview", false]
+  ]);
+  const stored = JSON.parse(await fs.readFile(path.join(home, "duties.json"), "utf8"));
+  assert.equal(stored.wakeups.find(({ id }) => id === "first").dispatchMode, "auto");
+  assert.deepEqual(stored.wakeups.find(({ id }) => id === "first").wakeTimes, ["05:00"]);
+});
+
+test("a service tick preserves wakeup dispatch settings edited during a turn", async () => {
+  const home = await tempHome();
+  const profile = await initAgent({
+    name: "Service Settings",
+    soul: "",
+    home,
+    threadId: "thread-service-settings",
+    cwd: "/tmp/service-settings"
+  });
+  await configureService({ home, enabled: true, wakeupDispatchMode: "app-server" });
+  await configureWakeup("morning", { home, wakeTimes: ["05:00"], dispatchMode: "auto" });
+  const now = new Date(2026, 6, 10, 8, 0, 0);
+  const result = await runServiceOnce({
+    home,
+    now,
+    capture: false,
+    dispatchClient: {
+      async routeTextToThread(params) {
+        assert.equal(params.threadId, profile.threadId);
+        await configureService({ home, wakeupDispatchMode: "configured" });
+        return { action: "start-desktop", turnId: "settings-turn" };
+      }
+    }
+  });
+  assert.equal(result.duties.results[0].status, "delivered");
+  const status = await serviceStatus({ home, now });
+  assert.equal(status.wakeupDispatchMode, "configured");
+  assert.equal(status.lastRunAt, now.toISOString());
+});
+
 test("scheduled dispatch reconciles an accepted Desktop turn after timeout and does not retry it", async () => {
   const home = await tempHome();
   const codexHomePath = await tempHome();
@@ -4062,11 +4136,14 @@ test("scheduled dispatch reconciles an accepted Desktop turn after timeout and d
 
   let dispatchCalls = 0;
   const dispatchClient = {
-    async routeTextToThread() {
+    async steerThreadFollowerTurn() {
+      throw new Error("no active turn");
+    },
+    async startThreadFollowerTurn() {
       dispatchCalls += 1;
-      const error = new Error("Timed out waiting for Codex Desktop method turn/start.");
+      const error = new Error("Timed out waiting for Codex IPC method thread-follower-start-turn.");
       error.code = "request-timeout";
-      error.method = "turn/start";
+      error.method = "thread-follower-start-turn";
       throw error;
     },
     disconnect() {}
@@ -4150,10 +4227,13 @@ test("scheduled dispatch defers an idle-required Desktop turn without marking th
   });
 
   const dispatchClient = {
-    async routeTextToThread() {
-      const error = new Error("Codex Desktop task thread-busy-desktop has an active turn; defer this inbound message until the task is idle.");
+    async steerThreadFollowerTurn() {
+      throw new Error("no active turn");
+    },
+    async startThreadFollowerTurn() {
+      const error = new Error("Codex task thread-busy-desktop has an active turn; defer this inbound message until the task is idle.");
       error.code = "active-turn-pending";
-      error.method = "turn/start";
+      error.method = "thread-follower-start-turn";
       throw error;
     },
     disconnect() {}
@@ -4268,7 +4348,7 @@ test("duties configure CLI preserves required tools when changing dispatch mode"
 
   const result = JSON.parse(stdout);
   assert.deepEqual(result.duties[0].requiredTools, ["calendar", "email"]);
-  assert.equal(result.duties[0].dispatchMode, "desktop-controller");
+  assert.equal(result.duties[0].dispatchMode, "auto");
 });
 
 test("duties configure CLI can attach skill-backed duty prompts", async () => {
@@ -4383,9 +4463,12 @@ test("service tick can dispatch pending external messages when explicitly enable
       capture: false,
       now: new Date("2026-06-14T17:00:00Z"),
       dispatchClient: {
-        async routeTextToThread(params) {
-          calls.push(["start-desktop", params.threadId, params.cwd, params.text]);
-          return { action: "start-desktop", turnId: "turn-service-dispatch" };
+        async steerThreadFollowerTurn() {
+          throw new Error("no active turn");
+        },
+        async startThreadFollowerTurn(params) {
+          calls.push(["start", params.conversationId, params.cwd, params.text]);
+          return { turnId: "turn-service-dispatch" };
         }
       }
     });
@@ -4396,7 +4479,7 @@ test("service tick can dispatch pending external messages when explicitly enable
     assert.equal(result.externalDispatch.delivered, 1);
     assert.equal(result.externalDispatch.pending, 0);
     assert.equal(result.externalDispatch.results[0].dispatch.turnId, "turn-service-dispatch");
-    assert.equal(calls[0][0], "start-desktop");
+    assert.equal(calls[0][0], "start");
     assert.match(calls[0][3], /Please route me from the service/);
     assert.deepEqual(await listExternalMessages(profile), []);
     assert.equal((await serviceStatus({ home })).externalDispatch.pending, 0);

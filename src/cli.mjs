@@ -1233,6 +1233,7 @@ async function main(argv = process.argv.slice(2)) {
     const status = await configureService({
       enabled: options.enable ? true : options.disable ? false : null,
       intervalMinutes: options.intervalMinutes || options.interval,
+      wakeupDispatchMode: options.wakeupDispatchMode,
       dispatchEnabled: options.enableDispatch ? true : options.disableDispatch ? false : null,
       dispatchMode: options.dispatchMode,
       dispatchLimit: options.dispatchLimit,
@@ -1430,7 +1431,7 @@ function usage() {
     "  wakefield health run-once [--json]",
     "  wakefield health launch-agent status|print|install|load|reload|unload|uninstall [--json]",
     "  wakefield service status [--json]",
-    "  wakefield service configure [--enable|--disable] [--interval-minutes N] [--enable-dispatch|--disable-dispatch] [--dispatch-mode MODE] [--dispatch-limit N] [--enable-health|--disable-health] [--health-alert-command PATH] [--envFile PATH|--clearEnvFile] [--json]",
+    "  wakefield service configure [--enable|--disable] [--interval-minutes N] [--wakeup-dispatch-mode configured|app-server] [--enable-dispatch|--disable-dispatch] [--dispatch-mode MODE] [--dispatch-limit N] [--enable-health|--disable-health] [--health-alert-command PATH] [--envFile PATH|--clearEnvFile] [--json]",
     "  wakefield service run-once [--limit N] [--no-capture] [--json]",
     "  wakefield service launch-agent status [--json]",
     "  wakefield service launch-agent print",

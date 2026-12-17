@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { CodexDispatchUncertainError, routePromptToCodex } from "./codex-ipc.mjs";
 import { findTurnForPrompt, findThreadRolloutPath } from "../packages/connector-shared/src/codex-rollout-watch.mjs";
-import { dutiesPath, appHome, expandHome } from "./paths.mjs";
+import { dutiesPath, appHome, expandHome, serviceConfigPath } from "./paths.mjs";
 import { readJson, writeJson } from "./json-store.mjs";
 
 const DUTIES_SCHEMA_VERSION = 1;
@@ -153,9 +153,10 @@ export async function dutyStatuses({
   includeCompatibilityWakeups = true
 } = {}) {
   const document = await loadDuties({ home });
+  const wakeupDispatchMode = await configuredWakeupDispatchMode(home);
   return {
     ...document,
-    wakeups: wakeupStatuses(document, { now, includeCompatibilityWakeups })
+    wakeups: wakeupStatuses(document, { now, includeCompatibilityWakeups, wakeupDispatchMode })
   };
 }
 
@@ -174,7 +175,8 @@ export async function runDueDuties(agent, {
   const reconciliation = await reconcilePendingDispatches(document, { home, now });
   let nextDocument = reconciliation.document;
   const pendingWakeupIds = new Set(nextDocument.pendingDispatches.map((item) => item.wakeupId));
-  const selected = wakeupStatuses(nextDocument, { now, includeCompatibilityWakeups: true })
+  const wakeupDispatchMode = await configuredWakeupDispatchMode(home);
+  const selected = wakeupStatuses(nextDocument, { now, wakeupDispatchMode })
     .filter((duty) => !only || duty.id === only)
     .filter((duty) => !pendingWakeupIds.has(duty.id))
     .filter((duty) => duty.enabled && (force || duty.due));
@@ -251,6 +253,8 @@ export async function runDuty(agent, duty, {
       prompt: route.prompt,
       permissions: route.permissions,
       mode,
+      deepLinkWake: false,
+      client: dispatchClient,
       desktopController: dispatchClient,
       socketPath: dispatchSocketPath,
       codexHomePath,
@@ -514,7 +518,18 @@ function normalizePendingDispatch(value) {
   };
 }
 
-function wakeupStatuses(document, { now, includeCompatibilityWakeups = true }) {
+async function configuredWakeupDispatchMode(home) {
+  const service = await readJson(serviceConfigPath(home), {});
+  return normalizeWakeupDispatchMode(service.wakeupDispatchMode);
+}
+
+export function normalizeWakeupDispatchMode(value) {
+  if (value == null || value === "configured") return "configured";
+  if (value === "app-server") return value;
+  throw new Error("Wakeup dispatch mode must be configured or app-server.");
+}
+
+function wakeupStatuses(document, { now, includeCompatibilityWakeups = true, wakeupDispatchMode }) {
   const dutiesById = new Map(document.duties.map((duty) => [duty.id, duty]));
   const pendingDispatches = document.pendingDispatches || [];
   const explicitWakeups = document.wakeups.map((wakeup) => resolveWakeup(wakeup, dutiesById, {
@@ -530,7 +545,7 @@ function wakeupStatuses(document, { now, includeCompatibilityWakeups = true }) {
       }))
     : [];
   return [...explicitWakeups, ...compatibilityWakeups]
-    .map((wakeup) => wakeupStatus(wakeup, { now, pendingDispatches }))
+    .map((wakeup) => wakeupStatus(wakeup, { now, pendingDispatches, wakeupDispatchMode }))
     .sort(compareWakeupsByWakeTime);
 }
 
@@ -578,12 +593,15 @@ function legacyWakeupFromDuty(duty) {
   };
 }
 
-function wakeupStatus(wakeup, { now, pendingDispatches = [] }) {
+function wakeupStatus(wakeup, { now, pendingDispatches = [], wakeupDispatchMode }) {
   const normalized = normalizeWakeup(wakeup);
   const pendingDispatch = pendingDispatches.find((item) => item.wakeupId === normalized.id);
   const resolved = {
     ...wakeup,
     ...normalized,
+    dispatchMode: normalized.dispatchMode === "auto" && wakeupDispatchMode === "app-server"
+      ? "app-server"
+      : normalized.dispatchMode,
     dutyIds: wakeup.dutyIds || normalized.duties,
     dutyItems: wakeup.dutyItems || [],
     missingDuties: wakeup.missingDuties || [],
@@ -836,12 +854,13 @@ function timeOfDayMinutes(value) {
 
 function normalizeDispatchMode(value) {
   const mode = String(value || DEFAULT_DISPATCH_MODE).trim();
-  // These names were persisted by the retired thread-follower transport.
-  // Loading them performs a one-way migration; no duty path may use that
-  // transport again.
-  if (["ipc", "auto", "steer", "start"].includes(mode)) return "desktop-controller";
-  if (["desktop-controller", "dry-run", "manual"].includes(mode)) return mode;
-  throw new Error("Duty dispatch mode must be desktop-controller, dry-run, or manual.");
+  // Dispatch through the ChatGPT-owned follower so scheduled work appears in
+  // the selected visible task and does not contend with a second app-server.
+  if (["desktop-controller", "ipc", "auto", "follower-auto"].includes(mode)) return "auto";
+  if (["steer", "follower-steer"].includes(mode)) return "steer";
+  if (["start", "follower-start"].includes(mode)) return "start";
+  if (["app-server", "dry-run", "manual"].includes(mode)) return mode;
+  throw new Error("Duty dispatch mode must be auto, app-server, steer, start, dry-run, or manual.");
 }
 
 function formatDutyCadence(duty) {

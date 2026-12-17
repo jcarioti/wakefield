@@ -475,7 +475,7 @@ function stringListSchema() {
 }
 
 function dispatchModeSchema() {
-  return z.enum(["dry-run", "manual", "desktop-controller", "ipc", "auto", "steer", "start"]);
+  return z.enum(["dry-run", "manual", "app-server", "desktop-controller", "ipc", "auto", "follower-auto", "steer", "follower-steer", "start", "follower-start"]);
 }
 
 function scopeFromInput(input = {}) {

@@ -4,10 +4,10 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { connectorStatus } from "./connectors.mjs";
-import { dutyStatuses, runDueDuties } from "./duties.mjs";
+import { dutyStatuses, normalizeWakeupDispatchMode, runDueDuties } from "./duties.mjs";
 import { pollEmailImap } from "./email-imap.mjs";
 import { loadEnvFile } from "./service-env.mjs";
-import { ensureDir, pathExists, readJson, writeJson } from "./json-store.mjs";
+import { ensureDir, pathExists, readJson, withFileMutationLock, writeJson } from "./json-store.mjs";
 import { dispatchExternalMessage } from "./inbox-dispatch.mjs";
 import { pollImessageChatDb } from "./imessage-chatdb.mjs";
 import { listExternalMessages } from "./external-messages.mjs";
@@ -19,7 +19,7 @@ import { normalizeHealth, runHealthCheck } from "./health.mjs";
 
 const DEFAULT_INTERVAL_MINUTES = 15;
 const DEFAULT_DISPATCH_LIMIT = 3;
-const DEFAULT_DISPATCH_MODE = "desktop-controller";
+const DEFAULT_DISPATCH_MODE = "auto";
 export const LAUNCH_AGENT_LABEL = "com.wakefield.service";
 export const HEALTH_LAUNCH_AGENT_LABEL = "com.wakefield.health";
 const execFileAsync = promisify(execFile);
@@ -41,6 +41,7 @@ export async function serviceStatus({
     intervalMinutes: config.intervalMinutes,
     lastRunAt: config.lastRunAt || null,
     nextRunAt: nextRunAt(config),
+    wakeupDispatchMode: config.wakeupDispatchMode,
     externalDispatch: {
       ...config.externalDispatch,
       pending: pendingExternalMessages
@@ -68,6 +69,7 @@ export async function configureService({
   home = appHome(),
   enabled = null,
   intervalMinutes = null,
+  wakeupDispatchMode = null,
   dispatchEnabled = null,
   dispatchMode = null,
   dispatchLimit = null,
@@ -75,27 +77,31 @@ export async function configureService({
   clearEnvFile = false,
   health = null
 } = {}) {
-  const current = await loadServiceConfig(home);
-  const hasEnvFile = envFile != null && envFile !== false;
-  const next = {
-    ...current,
-    enabled: enabled == null ? current.enabled : Boolean(enabled),
-    intervalMinutes: intervalMinutes == null ? current.intervalMinutes : normalizeInterval(intervalMinutes),
-    envFile: clearEnvFile
-      ? null
-      : hasEnvFile
-        ? normalizeEnvFile(envFile)
-        : current.envFile,
-    externalDispatch: {
-      ...current.externalDispatch,
-      enabled: dispatchEnabled == null ? current.externalDispatch.enabled : Boolean(dispatchEnabled),
-      mode: dispatchMode == null ? current.externalDispatch.mode : normalizeDispatchMode(dispatchMode),
-      limit: dispatchLimit == null ? current.externalDispatch.limit : normalizeDispatchLimit(dispatchLimit)
-    },
-    health: health == null ? current.health : normalizeHealth(health),
-    updatedAt: new Date().toISOString()
-  };
-  await writeJson(serviceConfigPath(home), next);
+  const configPath = serviceConfigPath(home);
+  await withFileMutationLock(configPath, async () => {
+    const current = await loadServiceConfig(home);
+    const hasEnvFile = envFile != null && envFile !== false;
+    const next = {
+      ...current,
+      enabled: enabled == null ? current.enabled : Boolean(enabled),
+      intervalMinutes: intervalMinutes == null ? current.intervalMinutes : normalizeInterval(intervalMinutes),
+      wakeupDispatchMode: wakeupDispatchMode == null ? current.wakeupDispatchMode : normalizeWakeupDispatchMode(wakeupDispatchMode),
+      envFile: clearEnvFile
+        ? null
+        : hasEnvFile
+          ? normalizeEnvFile(envFile)
+          : current.envFile,
+      externalDispatch: {
+        ...current.externalDispatch,
+        enabled: dispatchEnabled == null ? current.externalDispatch.enabled : Boolean(dispatchEnabled),
+        mode: dispatchMode == null ? current.externalDispatch.mode : normalizeDispatchMode(dispatchMode),
+        limit: dispatchLimit == null ? current.externalDispatch.limit : normalizeDispatchLimit(dispatchLimit)
+      },
+      health: health == null ? current.health : normalizeHealth(health),
+      updatedAt: new Date().toISOString()
+    };
+    await writeJson(configPath, next);
+  }, { lockName: "service-config" });
   return serviceStatus({ home });
 }
 
@@ -154,12 +160,15 @@ export async function runServiceOnce({
       pending: (await listExternalMessages(agent, { status: "pending", limit: 10000 })).length,
       results: []
     };
-  const nextConfig = {
-    ...config,
-    lastRunAt: now.toISOString(),
-    updatedAt: now.toISOString()
-  };
-  await writeJson(serviceConfigPath(home), nextConfig);
+  const configPath = serviceConfigPath(home);
+  await withFileMutationLock(configPath, async () => {
+    const current = await loadServiceConfig(home);
+    await writeJson(configPath, {
+      ...current,
+      lastRunAt: now.toISOString(),
+      updatedAt: now.toISOString()
+    });
+  }, { lockName: "service-config" });
 
   const health = await runHealthCheck({
     home,
@@ -188,6 +197,7 @@ export function formatServiceStatus(status) {
     "Wakefield service",
     `enabled: ${status.enabled ? "yes" : "no"}`,
     `interval: ${status.intervalMinutes} minutes`,
+    `wakeup dispatch: ${status.wakeupDispatchMode}`,
     `external dispatch: ${status.externalDispatch.enabled ? `${status.externalDispatch.mode}, limit ${status.externalDispatch.limit}` : "disabled"}`,
     `health monitor: ${status.health?.enabled ? "enabled" : "disabled"}`,
     `env file: ${formatEnvironment(status.environment)}`,
@@ -465,6 +475,7 @@ async function loadServiceConfig(home) {
   return {
     enabled: Boolean(current.enabled),
     intervalMinutes: normalizeInterval(current.intervalMinutes || DEFAULT_INTERVAL_MINUTES),
+    wakeupDispatchMode: normalizeWakeupDispatchMode(current.wakeupDispatchMode),
     externalDispatch: normalizeExternalDispatch(current.externalDispatch),
     envFile: normalizeEnvFile(current.envFile || process.env.WAKEFIELD_ENV_FILE || null),
     lastRunAt: current.lastRunAt || null,
@@ -559,9 +570,11 @@ function normalizeExternalDispatch(value = {}) {
 
 function normalizeDispatchMode(value) {
   const mode = String(value || DEFAULT_DISPATCH_MODE).trim();
-  if (["ipc", "auto", "steer", "start"].includes(mode)) return "desktop-controller";
-  if (["desktop-controller", "dry-run", "manual"].includes(mode)) return mode;
-  throw new Error("External dispatch mode must be desktop-controller, dry-run, or manual.");
+  if (["desktop-controller", "ipc", "auto", "follower-auto"].includes(mode)) return "auto";
+  if (["steer", "follower-steer"].includes(mode)) return "steer";
+  if (["start", "follower-start"].includes(mode)) return "start";
+  if (["dry-run", "manual"].includes(mode)) return mode;
+  throw new Error("External dispatch mode must be auto, steer, start, dry-run, or manual.");
 }
 
 function normalizeDispatchLimit(value) {

@@ -39,6 +39,7 @@ export async function dispatchExternalMessage(agent, {
       prompt: route.prompt,
       permissions: route.permissions,
       mode: normalizedMode,
+      client,
       desktopController: client,
       socketPath
     });
@@ -68,9 +69,11 @@ export async function dispatchExternalMessage(agent, {
 
 function normalizeDispatchMode(value) {
   const mode = String(value || "dry-run").trim();
-  if (["ipc", "auto", "steer", "start"].includes(mode)) return "desktop-controller";
-  if (["desktop-controller", "dry-run", "manual"].includes(mode)) return mode;
-  throw new Error("External dispatch mode must be desktop-controller, dry-run, or manual.");
+  if (["desktop-controller", "ipc", "auto", "follower-auto"].includes(mode)) return "auto";
+  if (["steer", "follower-steer"].includes(mode)) return "steer";
+  if (["start", "follower-start"].includes(mode)) return "start";
+  if (["dry-run", "manual"].includes(mode)) return mode;
+  throw new Error("External dispatch mode must be auto, steer, start, dry-run, or manual.");
 }
 
 export function formatDispatchResult(result) {
