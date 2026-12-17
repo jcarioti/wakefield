@@ -30,19 +30,26 @@ export async function startSpectrumBridgeIpcServer({
 
   const server = net.createServer((socket) => {
     const lines = readline.createInterface({ input: socket });
+    // Readline emits its own error when the input socket fails.
+    lines.on("error", () => lines.close());
+    socket.once("close", () => lines.close());
     lines.on("line", async (line) => {
       if (!line.trim()) return;
       let request;
+      let response;
       try {
         request = JSON.parse(line);
         const result = await handler(request);
-        socket.write(`${JSON.stringify({ id: request.id || null, ok: true, result })}\n`);
+        response = JSON.stringify({ id: request.id || null, ok: true, result });
       } catch (error) {
-        socket.write(`${JSON.stringify({
+        response = JSON.stringify({
           id: request?.id || null,
           ok: false,
           error: error.message
-        })}\n`);
+        });
+      }
+      if (!socket.destroyed && socket.writable) {
+        socket.write(`${response}\n`);
       }
     });
     socket.on("error", (error) => {
