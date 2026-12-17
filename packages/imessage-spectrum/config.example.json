@@ -7,12 +7,8 @@
     "connectTimeoutMs": 10000,
     "lockTimeoutMs": 45000,
     "lockStaleMs": 90000,
-    "desktopController": {
-      "controlSocketPath": "~/.codex/app-server-control/app-server-control.sock",
-      "codexPath": "~/.codex/packages/standalone/current/codex",
-      "ensureDaemon": true,
-      "requireRemoteControlConnected": true,
-      "requireDesktopOwnership": true
+    "deepLinkWake": {
+      "enabled": true
     }
   },
   "fastResponses": {
@@ -77,7 +73,7 @@
       "id": "agent",
       "displayName": "Wakefield Agent",
       "threadId": "019e51a5-5ad3-7991-87d4-4745494f7ae9",
-      "routeMode": "desktop-controller",
+      "routeMode": "follower-auto",
       "cwd": "~/WakefieldAgents/agent",
       "allowedAddresses": [
         "+15551234567"

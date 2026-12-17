@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 
 const QUEUE_VERSION = 1;
 const DELIVERED_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -77,7 +78,6 @@ export class SpectrumDeliveryQueue {
         ...record,
         attempts: Number(record.attempts || 0) + 1,
         lastAttemptAt: this.#timestamp(),
-        lastError: null,
         nextAttemptAt: null
       };
     });
@@ -167,7 +167,13 @@ export class SpectrumDeliveryQueue {
       updatedAt: this.#timestamp(),
       records: state.records
     };
-    await fs.writeFile(this.#queuePath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    const tempPath = `${this.#queuePath}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(tempPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+      await fs.rename(tempPath, this.#queuePath);
+    } finally {
+      await fs.rm(tempPath, { force: true });
+    }
   }
 
   #withWrite(operation) {

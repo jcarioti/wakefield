@@ -50,6 +50,6 @@ export class SpectrumAppOperationGate {
 }
 
 export function isSpectrumChannelShutdownError(error) {
-  return /channel has been shut down|connection dropped|connection closed|socket closed|socket hang up|closed before response/i
+  return /channel has been shut down|connection dropped|connection closed|socket closed|socket hang up|closed before response|platform\s+["']?imessage["']?\s+is not registered/i
     .test(String(error?.message || error || ""));
 }

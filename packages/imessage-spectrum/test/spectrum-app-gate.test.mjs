@@ -62,5 +62,6 @@ test("SpectrumAppOperationGate enforces a minimum gap between operation starts",
 test("isSpectrumChannelShutdownError recognizes provider channel closure", () => {
   assert.equal(isSpectrumChannelShutdownError(new Error("Channel has been shut down")), true);
   assert.equal(isSpectrumChannelShutdownError(new Error("Connection dropped")), true);
+  assert.equal(isSpectrumChannelShutdownError(new Error('Platform "iMessage" is not registered')), true);
   assert.equal(isSpectrumChannelShutdownError(new Error("Too many requests")), false);
 });

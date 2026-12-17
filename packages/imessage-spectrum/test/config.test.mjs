@@ -52,7 +52,7 @@ test("loadConnectorConfig normalizes iMessage paths and allowlists", async () =>
   assert.equal(config.fastResponses.enabled, true);
   assert.equal(config.imessage.sendReadReceipts, true);
   assert.equal(config.imessage.typing.showWhileThinking, true);
-  assert.equal(config.targets[0].routeMode, "desktop-controller");
+  assert.equal(config.targets[0].routeMode, "follower-auto");
   assert.equal(config.codex.desktopController.requireDesktopOwnership, true);
   assert.equal(config.codex.lockTimeoutMs, 45000);
   assert.equal(config.codex.lockStaleMs, 90000);

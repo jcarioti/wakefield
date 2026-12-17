@@ -47,7 +47,7 @@ import {
   spectrumSpaceType
 } from "./spectrum-message-format.mjs";
 import { restoreStandardServiceTierAfterFastResponse, sendTextToCodexTarget } from "@wakefield/connector-shared/codex-router.mjs";
-import { findThreadRolloutPath, waitForTurnCompletion } from "@wakefield/connector-shared/codex-rollout-watch.mjs";
+import { findThreadRolloutPath, findTurnForPrompt, waitForTurnCompletion } from "@wakefield/connector-shared/codex-rollout-watch.mjs";
 import { acquireSingletonProcessLock } from "@wakefield/connector-shared/lock.mjs";
 import { recordWakefieldConnectorTurn } from "@wakefield/connector-shared/wakefield-memory.mjs";
 import {
@@ -625,6 +625,13 @@ async function routeDeliveryRecordNow(record, { space = null, message = null, so
   const target = targetForDelivery(record);
   let deliveryRecord = record;
   try {
+    const accepted = target.routeMode === "app-server" && record.lastAttemptAt
+      ? await findTurnForPrompt({
+        rolloutPath: target.rolloutPath || await findThreadRolloutPath(target.threadId),
+        prompt: record.codexText,
+        afterTimestamp: record.lastAttemptAt
+      })
+      : null;
     deliveryRecord = await beginPendingDeliveryAttempt(deliveryQueue, record);
     if (!deliveryRecord) {
       console.log(`Skipping Photon/Spectrum iMessage ${record.messageId}; delivery is no longer pending.`);
@@ -635,14 +642,16 @@ async function routeDeliveryRecordNow(record, { space = null, message = null, so
       console.log(`Skipping Photon/Spectrum iMessage ${deliveryRecord.messageId}; delivery was already logged.`);
       return null;
     }
-    const routeResult = await sendTextToCodexTarget({
-      target,
-      text: deliveryRecord.codexText,
-      mode: target.routeMode,
-      codex: config.codex,
-      serviceTier: config.fastResponses.enabled ? "priority" : undefined,
-      activeTurnPolicy: "steer"
-    });
+    const routeResult = accepted
+      ? { action: "already-accepted", threadId: target.threadId, turnId: accepted.turnId }
+      : await sendTextToCodexTarget({
+        target,
+        text: deliveryRecord.codexText,
+        mode: target.routeMode,
+        codex: config.codex,
+        serviceTier: config.fastResponses.enabled ? "priority" : undefined,
+        activeTurnPolicy: target.routeMode === "app-server" ? "defer" : "steer"
+      });
     await appendEventLog(target, deliveredEventLogRecord(deliveryRecord, routeResult));
     await deliveryQueue.markDelivered(deliveryRecord.id, routeResult);
     console.log(`Routed Photon/Spectrum iMessage ${deliveryRecord.messageId} to ${target.id} via Codex ${routeResult.action}${source === "live" ? "" : ` (${source} replay)`}.`);
@@ -654,7 +663,9 @@ async function routeDeliveryRecordNow(record, { space = null, message = null, so
     return routeResult;
   } catch (error) {
     await deliveryQueue.markAttemptFailed(record.id, error, {
-      retryAfterMs: deliveryRetryBackoffMs(deliveryRecord)
+      retryAfterMs: target.routeMode === "app-server"
+        ? config.imessage.spectrum.deliveryRetryMs
+        : deliveryRetryBackoffMs(deliveryRecord)
     }).catch((queueError) => {
       console.warn(`Failed to record delivery failure for ${record.id}: ${queueError.message}`);
     });

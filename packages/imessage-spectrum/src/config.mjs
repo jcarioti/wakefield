@@ -375,11 +375,15 @@ function normalizeDesktopController(value, { cwd }) {
 }
 
 function normalizeRouteMode(value) {
-  const mode = value || "desktop-controller";
-  if (mode !== "desktop-controller") {
-    throw new Error(`Unsupported Codex routeMode ${mode}; this build requires desktop-controller.`);
+  // A standalone app-server can write to the same persisted task as ChatGPT,
+  // but it cannot share ChatGPT's writer lease. Keep connector turns in the
+  // visible, app-owned thread follower instead.
+  const mode = value || "follower-auto";
+  if (["desktop-controller", "auto", "ipc"].includes(mode)) return "follower-auto";
+  if (["app-server", "follower-auto", "follower-steer", "follower-start", "steer", "start"].includes(mode)) {
+    return mode;
   }
-  return mode;
+  throw new Error(`Unsupported Codex routeMode ${mode}.`);
 }
 
 function normalizeService(value) {

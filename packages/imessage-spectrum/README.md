@@ -74,7 +74,7 @@ Edit `config.local.json`:
 - `imessage.typing.showWhileThinking`: defaults to `true`, matching Discord. The connector shows typing while the routed Codex turn is active, then stops when the turn completes.
 - `targets[].threadId`: Codex conversation id for the persistent agent personality.
 - `targets[].cwd`: workspace used when starting the Codex turn. Point this at the agent workspace whose `AGENTS.md` should be active.
-- `codex.desktopController`: daemon socket, Codex binary, and strict Desktop ownership settings for required `desktop-controller` routing.
+- `codex.deepLinkWake`: opens the selected ChatGPT task if its follower needs to be re-registered after an app restart.
 - `allowAllAddresses`: route every inbound Spectrum iMessage into the selected agent. Keep this true only for a dedicated Photon project owned by that agent.
 - `allowedAddresses`, `allowedChatIds`, `allowedChatGuids`, and `allowedSpaceIds`: inbound authorization when not using `allowAllAddresses`.
 - `imessage.allowedOutboundAddresses`, `allowedOutboundChatIds`, `allowedOutboundChatGuids`, and `allowedOutboundSpaceIds`: outbound MCP safety allowlists.
@@ -157,7 +157,7 @@ This still avoids Wakefield and Codex as the assertion layer; local `imsg` is on
 
 ## Runtime Rules
 
-- The connector routes delivery only through `desktop-controller`; missing route mode is normalized to that value and any legacy mode is rejected during config loading.
+- The connector routes delivery through `follower-auto`; legacy daemon modes are migrated to that route when configuration loads.
 - Spectrum inbound messages are handled concurrently. Each prompt carries the source sender, space id, message id, and reply target so the selected agent can answer different people and scheduled wakeups in the same persistent thread without mixing recipients.
 - Spectrum prompts put the new message or reaction event first, then any replied-to or reacted-to message history that Spectrum supplied, then compact internal routing fields. Use `imessage_read_recent_batch` only when that inline context is still ambiguous.
 - Spectrum read receipts are sent after Codex accepts the message into the agent conversation. They are not sent for messages that fail authorization or fail to route, and they do not wait for the model turn to finish.
