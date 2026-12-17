@@ -14,6 +14,10 @@ LAUNCHER="$MACOS/WakefieldLaunch"
 LAUNCH_AGENT_LABEL="dev.wakefield.menubar"
 LAUNCH_AGENT_PATH="$HOME/Library/LaunchAgents/${LAUNCH_AGENT_LABEL}.plist"
 CLI_PATH="$ROOT/src/cli.mjs"
+SHARED_APP_SERVER=""
+if [[ "${1:-}" == "--shared-codex-app-server" ]]; then
+  SHARED_APP_SERVER="$1"
+fi
 NODE_PATH="${WAKEFIELD_NODE:-${WAKEFIELD_NODE_PATH:-${npm_node_execpath:-}}}"
 if [[ -z "$NODE_PATH" ]]; then
   NODE_PATH="$(command -v node || true)"
@@ -67,9 +71,8 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 PLIST
 
 mkdir -p "$HOME/Library/LaunchAgents"
-# This is Codex's durable, login-time app-server manager. Keep it enabled so
-# Wakefield's controller has its daemon before the Desktop app is opened.
-"$HOME/.codex/packages/standalone/current/codex" app-server daemon bootstrap --remote-control
+# Shared-server mode starts one daemon before opening Desktop. Both clients
+# use its control socket, so they share the same writer.
 launchctl bootout "gui/$(id -u)/${LAUNCH_AGENT_LABEL}" >/dev/null 2>&1 || true
 cat > "$LAUNCH_AGENT_PATH" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -84,6 +87,7 @@ cat > "$LAUNCH_AGENT_PATH" <<PLIST
     <string>${EXECUTABLE}</string>
     <string>${HOME}/.codex/packages/standalone/current/codex</string>
     <string>/Applications/ChatGPT.app</string>
+    <string>${SHARED_APP_SERVER}</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
