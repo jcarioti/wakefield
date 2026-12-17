@@ -21,6 +21,15 @@ importers:
         specifier: ^3.25.76
         version: 3.25.76
 
+  packages/claude-codex-bridge:
+    dependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.20.0
+        version: 1.29.0(zod@3.25.76)
+      zod:
+        specifier: ^3.25.76
+        version: 3.25.76
+
   packages/connector-shared:
     dependencies:
       ws:

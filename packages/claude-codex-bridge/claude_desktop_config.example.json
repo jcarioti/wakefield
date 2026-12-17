@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "claude-codex-bridge": {
+      "command": "node",
+      "args": ["/absolute/path/to/claude-codex-bridge/src/mcp-server.mjs"]
+    }
+  }
+}
