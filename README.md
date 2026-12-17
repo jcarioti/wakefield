@@ -65,8 +65,9 @@ The selected Codex chat is the personality. Wakefield does not replace Codex
 inside the ChatGPT desktop app; it routes work into that same conversation.
 
 For a new assistant, run `wakefield agent open-new-thread`. Wakefield creates a
-persistent task in the daemon-backed ChatGPT Desktop runtime, starts the
-bootstrap turn, selects the returned task id, and retargets connector configs.
+persistent task, starts the bootstrap turn, selects the returned task id, and
+retargets connector configs. Connector and scheduler work then use the
+ChatGPT app's thread follower, so work remains visible in that task.
 The workspace contains the generated `AGENTS.md` soul.
 
 After Wakefield installs Codex tools, it asks the live ChatGPT-hosted Codex runtime to
@@ -78,6 +79,15 @@ performs only the `initialize` handshake, and checks whether Codex session
 rollouts are readable. It explicitly does not exercise the private task-follower
 methods. After a ChatGPT desktop update, follow it with an attended managed
 connector `follower-probe` against a disposable or confirmed-idle task.
+
+Follower routing reconnects to the app-owned IPC socket and opens the existing
+thread when its follower is missing. On macOS, this recovery also checks for an
+orphaned legacy Codex managed daemon holding that thread's writer lock after an
+app update. It sends SIGTERM only when the daemon identity still matches its
+saved PID/start time, a replacement app-server belongs to the running desktop,
+and every rollout held by the old daemon has a confirmed completed or aborted
+turn. It never deletes writer locks or force-kills an active or unknown writer.
+Queued iMessage deliveries retain their retry state while the app is unavailable.
 
 ## Connectors
 
@@ -301,6 +311,12 @@ pnpm exec wakefield health launch-agent install --load
 pnpm exec wakefield health status
 ```
 
+For a Desktop instance configured to share the managed app-server, use
+`wakefield service configure --wakeup-dispatch-mode app-server`. This routes
+automatic wakeups through that server and preserves the schedules stored in
+agent packs. A busy chat defers the wakeup to the next service tick. Scheduled
+dispatch never opens or activates a Desktop window.
+
 External message dispatch is opt-in:
 
 ```bash
@@ -386,9 +402,30 @@ From a Wakefield checkout:
 pnpm run menubar:install
 ```
 
-The installer registers the menu bar app as a user LaunchAgent. At login it
-starts Wakefield's managed Codex app-server first, then opens Codex and the
-Wakefield menu bar app.
+The installer registers the menu bar app as a user LaunchAgent. By default it
+opens ChatGPT before the Wakefield menu bar app.
+
+On macOS, an iMessage target can use `"routeMode": "app-server"` to send turns
+through Codex’s app-server control socket. Keep the target’s existing `threadId`
+and `cwd`. Desktop and Wakefield must connect to the same server to share a
+live chat. Enable the shared server at login with:
+
+```bash
+pnpm run menubar:install --shared-codex-app-server
+```
+
+Quit and reopen an already running ChatGPT instance to pick up the new
+connection. The launcher configures Desktop’s `CODEX_APP_SERVER_WS_URL`
+override and uses the managed daemon’s local Unix socket. The app-server API
+is documented, while the Desktop override depends on the installed Desktop
+build. To go back, reinstall the launcher without the flag, run
+`launchctl unsetenv CODEX_APP_SERVER_WS_URL`, and change the target route back
+to `follower-auto` before reopening Desktop.
+
+`wakefield doctor` and `wakefield managed-connectors status imessage-spectrum`
+check the Spectrum bridge, the selected Codex transport, and outstanding
+delivery errors. An active turn leaves new messages queued until the chat is
+idle.
 
 For development:
 
