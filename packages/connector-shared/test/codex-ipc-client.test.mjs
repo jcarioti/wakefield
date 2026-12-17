@@ -81,8 +81,8 @@ test("full-access target permissions become Codex turn settings", () => {
   });
 });
 
-test("thread follower methods use app IPC protocol version 1", () => {
-  assert.equal(methodVersion("thread-follower-start-turn"), 1);
+test("thread follower methods use their current app IPC protocol versions", () => {
+  assert.equal(methodVersion("thread-follower-start-turn"), 2);
   assert.equal(methodVersion("thread-follower-steer-turn"), 1);
   assert.equal(methodVersion("thread-follower-submit-user-input"), 1);
 });
@@ -186,3 +186,33 @@ function trackConnections(server) {
   server.wakefieldConnections = connections;
   return server;
 }
+
+test('reconnects after app restart and ignores late events from the old socket', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wf-restart-'));
+  const socketPath = path.join(root, 'ipc.sock');
+  const first = initializeServer();
+  const second = initializeServer();
+  const client = new CodexIpcClient({ socketPath, requestTimeoutMs: 500 });
+  try {
+    await listen(first, socketPath);
+    await client.connect();
+    const oldSocket = client.socket;
+    client.disconnect();
+    await close(first);
+    await listen(second, socketPath);
+    await client.connect();
+    const newSocket = client.socket;
+    oldSocket.emit('close');
+    assert.equal(client.socket, newSocket);
+    assert.deepEqual(await client.request('initialize', {}), { clientId: 'test-client' });
+    const disconnected = new Promise(resolve => newSocket.once('close', resolve));
+    await close(second);
+    await disconnected;
+    assert.equal(client.socket, null);
+  } finally {
+    client.disconnect();
+    await close(first);
+    await close(second);
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

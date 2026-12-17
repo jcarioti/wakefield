@@ -166,6 +166,26 @@ test("desktop-controller mode uses the daemon-backed Desktop controller", async 
     ]);
 });
 
+test("app-server mode leaves busy chat deliveries pending without using follower IPC", async () => {
+  const busy = Object.assign(new Error("The existing chat has an active turn."), { code: "active-turn-pending" });
+  await assert.rejects(sendTextToCodexTarget({
+    target,
+    text: "queued iMessage",
+    mode: "app-server",
+    useLock: false,
+    desktopController: {
+      async routeTextToThread(params) {
+        assert.equal(params.threadId, target.threadId);
+        assert.equal(params.activeTurnPolicy, undefined);
+        throw busy;
+      }
+    },
+    wakeThread() {
+      assert.fail("App-server mode should not open a Desktop follower.");
+    }
+  }), (error) => error === busy);
+});
+
 test("desktop-controller mode forwards Fast and restores Standard after the response", async () => {
   const calls = [];
   const desktopController = {

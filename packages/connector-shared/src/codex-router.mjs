@@ -3,12 +3,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { CodexIpcClient } from "./codex-ipc-client.mjs";
 import { CodexDesktopController } from "./codex-desktop-controller.mjs";
+import { recoverOrphanedCodexWriter } from "./codex-orphan-recovery.mjs";
 import { withFileLock } from "./lock.mjs";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_DEEP_LINK_WAKE_WAIT_MS = 30000;
 const DEFAULT_DEEP_LINK_WAKE_POLL_MS = 1000;
-const DEFAULT_DEEP_LINK_WAKE_REOPEN_MS = 6000;
+const DEFAULT_DEEP_LINK_WAKE_REOPEN_MS = 0;
 
 export async function sendTextToCodexTarget({
   client = null,
@@ -29,7 +30,7 @@ export async function sendTextToCodexTarget({
   }
 
   const run = async () => {
-    if (mode === "desktop-controller") {
+    if (mode === "desktop-controller" || mode === "app-server") {
       const ownsController = desktopController == null;
       const controller = desktopController || createDesktopController(codex);
       try {
@@ -50,13 +51,14 @@ export async function sendTextToCodexTarget({
       requestTimeoutMs: codex.requestTimeoutMs
     });
     try {
+      const turnSettings = await readThreadTurnSettings({ target, codex, logger });
       if (mode === "follower-steer" || mode === "steer") {
         return withTarget(await steer(codexClient, target, text), target);
       }
       if (mode === "follower-start" || mode === "start") {
-        return withTarget(await start(codexClient, target, text), target);
+        return withTarget(await start(codexClient, target, text, turnSettings), target);
       }
-      return withTarget(await autoRoute(codexClient, target, text, { codex, wakeThread, logger }), target);
+      return withTarget(await autoRoute(codexClient, target, text, { codex, wakeThread, logger, turnSettings }), target);
     } finally {
       if (ownsClient) {
         codexClient.disconnect();
@@ -101,10 +103,10 @@ export async function restoreStandardServiceTierAfterFastResponse({
   }
 }
 
-async function autoRoute(client, target, text, { codex = {}, wakeThread = null, logger = console } = {}) {
+async function autoRoute(client, target, text, { codex = {}, wakeThread = null, logger = console, turnSettings = null } = {}) {
   let wakeResult = null;
   try {
-    return await autoRouteOnce(client, target, text);
+    return await autoRouteOnce(client, target, text, turnSettings);
   } catch (error) {
     if (!isMissingFollowerClientError(error) || !isDeepLinkWakeEnabled(codex)) {
       throw error;
@@ -121,7 +123,7 @@ async function autoRoute(client, target, text, { codex = {}, wakeThread = null, 
   let lastError = null;
   do {
     try {
-      const result = await autoRouteOnce(client, target, text);
+      const result = await autoRouteOnce(client, target, text, turnSettings);
       logger?.info?.(`Codex follower route recovered for ${target.id || target.threadId} after deep-link wake.`);
       return result;
     } catch (error) {
@@ -151,7 +153,7 @@ async function autoRoute(client, target, text, { codex = {}, wakeThread = null, 
   throw lastError;
 }
 
-async function autoRouteOnce(client, target, text) {
+async function autoRouteOnce(client, target, text, turnSettings = null) {
   try {
     return await steer(client, target, text);
   } catch (error) {
@@ -161,7 +163,7 @@ async function autoRouteOnce(client, target, text) {
   }
 
   try {
-    return await start(client, target, text);
+    return await start(client, target, text, turnSettings);
   } catch (error) {
     if (!isActiveTurnError(error)) {
       throw error;
@@ -178,6 +180,7 @@ export async function wakeCodexThreadForFollower({
   logger = console,
   reason = "initial"
 }) {
+  if (reason === "initial" && !wakeThread) await recoverOrphanedCodexWriter({ threadId: target.threadId, logger });
   const wakeConfig = normalizeDeepLinkWake(codex);
   const url = codexThreadDeepLink(target.threadId);
   const wakeVerb = reason === "retry" ? "re-opening" : "opening";
@@ -207,14 +210,35 @@ async function steer(client, target, text) {
   return { action: "steer", result, turnId: extractTurnId(result) };
 }
 
-async function start(client, target, text) {
+async function start(client, target, text, turnSettings = null) {
   const result = await client.startThreadFollowerTurn({
     conversationId: target.threadId,
     cwd: target.cwd,
     permissions: target.codexPermissions || null,
-    text
+    text,
+    ...turnSettings
   });
   return { action: "start", result, turnId: extractTurnId(result) };
+}
+
+async function readThreadTurnSettings({ target, codex = {}, logger = console } = {}) {
+  const settings = codex?.desktopController && codex.desktopController !== true
+    ? codex.desktopController
+    : {};
+  const controller = new CodexDesktopController({
+    socketPath: settings.controlSocketPath,
+    ensureDaemon: false,
+    requireDesktopOwnership: false,
+    logger
+  });
+  try {
+    return await controller.readThreadSettings({ threadId: target.threadId });
+  } catch (error) {
+    logger?.debug?.(`Could not read live Codex thread settings for ${target.threadId}; leaving turn settings inherited: ${error.message}`);
+    return null;
+  } finally {
+    controller.disconnect?.();
+  }
 }
 
 async function routeViaDesktopController(client, target, text, serviceTier = undefined, activeTurnPolicy = "defer") {
@@ -300,7 +324,7 @@ function isFollowerTurnRequestTimeout(error, text = errorText(error)) {
 }
 
 function resetUnresponsiveFollowerClient(client, error) {
-  if (isFollowerTurnRequestTimeout(error) && typeof client?.disconnect === "function") {
+  if (isMissingFollowerClientError(error) && typeof client?.disconnect === "function") {
     client.disconnect();
   }
 }
@@ -355,12 +379,42 @@ async function openCodexDeepLink(url, { command, args }) {
     throw new Error("Codex deep-link wake is enabled, but no open command is configured for this platform.");
   }
   const commandArgs = args == null
-    ? [url]
+    ? (process.platform === "darwin" && command === "/usr/bin/open" ? ["-g", url] : [url])
     : args.map((arg) => arg === "{url}" ? url : arg);
   await execFileAsync(command, commandArgs, { timeout: 10000 });
 }
 
-function createDesktopController(codex) {
+export async function probeCodexTarget({ target, codex = {}, timeoutMs = 1500, recover = false }) {
+  assertTarget(target);
+  const appServer = target.routeMode === "app-server";
+  const client = appServer
+    ? createDesktopController(codex, {
+      ensureDaemon: recover && codex.desktopController?.ensureDaemon !== false,
+      connectTimeoutMs: timeoutMs, requestTimeoutMs: timeoutMs
+    })
+    : new CodexIpcClient({
+      socketPath: codex.socketPath,
+      connectTimeoutMs: timeoutMs,
+      requestTimeoutMs: timeoutMs
+    });
+  try {
+    if (appServer) {
+      const thread = await client.readTask({ threadId: target.threadId, cwd: target.cwd });
+      if (thread.status?.type === "systemError") {
+        throw new Error("Codex reported a system error for the configured chat.");
+      }
+    } else {
+      await client.connect();
+    }
+    return { ok: true, detail: appServer ? "App-server returned the configured chat" : "Desktop IPC handshake succeeded" };
+  } catch (error) {
+    return { ok: false, detail: error.message };
+  } finally {
+    client.disconnect();
+  }
+}
+
+function createDesktopController(codex, overrides = {}) {
   const settings = codex?.desktopController && codex.desktopController !== true
     ? codex.desktopController
     : {};
@@ -372,7 +426,8 @@ function createDesktopController(codex) {
     requireDesktopOwnership: settings.requireDesktopOwnership,
     connectTimeoutMs: settings.connectTimeoutMs ?? codex?.connectTimeoutMs,
     requestTimeoutMs: settings.requestTimeoutMs ?? codex?.requestTimeoutMs,
-    startupTimeoutMs: settings.startupTimeoutMs
+    startupTimeoutMs: settings.startupTimeoutMs,
+    ...overrides
   });
 }
 

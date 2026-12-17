@@ -219,7 +219,11 @@ export class CodexDesktopController {
         { timeout: this.connectTimeoutMs, maxBuffer: 1024 * 1024 }
       );
     } catch (error) {
-      throw new CodexDesktopControllerError(`Could not identify the Codex daemon: ${error.message}`, {
+      const stderr = String(error.stderr || "").trim().split(/\r?\n/, 1)[0];
+      const detail = error.killed && error.signal === "SIGTERM"
+        ? `app-server daemon version timed out after ${this.connectTimeoutMs} ms`
+        : stderr || error.message;
+      throw new CodexDesktopControllerError(`Could not identify the Codex daemon: ${detail}`, {
         code: "daemon-identity-unavailable",
         details: error
       });
@@ -354,6 +358,18 @@ export class CodexDesktopController {
     return result;
   }
 
+  async readTask({ threadId, cwd = null } = {}) {
+    if (!nonEmpty(threadId)) throw new Error("Reading a Codex task requires threadId.");
+    await this.connect();
+    const { thread } = await this.request("thread/read", { threadId, includeTurns: false });
+    this.assertPersistentTask(thread, cwd, threadId, "thread/read");
+    return thread;
+  }
+
+  async readThreadSettings({ threadId } = {}) {
+    return pickTurnSettings(await this.readTask({ threadId }));
+  }
+
   async startTurn({ threadId, cwd = null, text = null, input = null, permissions = null } = {}) {
     const attached = await this.attachTask({ threadId, cwd });
     if (attached.thread?.status?.type === "active") {
@@ -439,6 +455,7 @@ export class CodexDesktopController {
       threadId,
       cwd: path.resolve(cwd),
       input: input || createTextInput(text),
+      ...pickTurnSettings(attached.thread),
       ...(serviceTier === undefined ? {} : { serviceTier }),
       ...normalizeCodexPermissions(permissions)
     });
@@ -484,7 +501,8 @@ export class CodexDesktopController {
     return active.id;
   }
 
-  assertPersistentTask(thread, expectedCwd = null, expectedThreadId = null) {
+  assertPersistentTask(thread, expectedCwd = null, expectedThreadId = null,
+    method = expectedThreadId == null ? "thread/start" : "thread/resume") {
     const actualCwd = typeof thread?.cwd === "string" ? path.resolve(thread.cwd) : null;
     if (
       !nonEmpty(thread?.id) ||
@@ -494,7 +512,7 @@ export class CodexDesktopController {
     ) {
       throw new CodexDesktopControllerError("Codex Desktop did not return the requested persistent task.", {
         code: "task-ownership-mismatch",
-        method: expectedThreadId == null ? "thread/start" : "thread/resume",
+        method,
         details: { expectedThreadId, expectedCwd, thread }
       });
     }
@@ -815,6 +833,13 @@ function normalizeThreadPermissions(permissions) {
 
 function compactObject(value) {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== null && item !== undefined));
+}
+
+function pickTurnSettings(thread) {
+  return compactObject({
+    model: thread?.model,
+    reasoningEffort: thread?.reasoningEffort
+  });
 }
 
 function nonEmpty(value) {

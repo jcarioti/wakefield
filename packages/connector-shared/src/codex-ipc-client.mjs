@@ -83,10 +83,12 @@ export function normalizeCodexPermissions(permissions = null) {
   };
 }
 
-export function createTurnStartParams({ cwd, input, permissions = null }) {
+export function createTurnStartParams({ cwd, input, permissions = null, model = undefined, reasoningEffort = undefined }) {
   return {
     cwd,
     input,
+    ...(model === undefined ? {} : { model }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     ...normalizeCodexPermissions(permissions)
   };
 }
@@ -262,9 +264,9 @@ export class CodexIpcClient {
         clearTimeout(timeout);
         this.socket = socket;
         this.socketPath = resolvedSocketPath;
-        socket.on("data", (chunk) => this.#handleData(chunk));
-        socket.on("error", (error) => this.#handleSocketError(error));
-        socket.on("close", () => this.#handleSocketClose());
+        socket.on("data", (chunk) => { if (this.socket === socket) this.#handleData(chunk); });
+        socket.on("error", (error) => { if (this.socket === socket) this.#handleSocketError(error); });
+        socket.on("close", () => { if (this.socket === socket) this.#handleSocketClose(); });
         resolve();
       });
       socket.once("error", (error) => {
@@ -290,14 +292,14 @@ export class CodexIpcClient {
     this.pending.clear();
   }
 
-  async startThreadFollowerTurn({ conversationId, cwd, text, input = createTextInput(text), permissions = null }) {
+  async startThreadFollowerTurn({ conversationId, cwd, text, input = createTextInput(text), permissions = null, model = undefined, reasoningEffort = undefined }) {
     return this.request(
       "thread-follower-start-turn",
       {
         conversationId,
-        turnStartParams: createTurnStartParams({ cwd, input, permissions })
+        turnStart: { request: { threadId: conversationId, ...createTurnStartParams({ cwd, input, permissions, model, reasoningEffort }) } }
       },
-      { version: 1 }
+      { version: 2 }
     );
   }
 
@@ -409,6 +411,7 @@ export class CodexIpcClient {
 export function methodVersion(method) {
   switch (method) {
     case "thread-follower-start-turn":
+      return 2;
     case "thread-follower-steer-turn":
     case "thread-follower-submit-user-input":
       return 1;

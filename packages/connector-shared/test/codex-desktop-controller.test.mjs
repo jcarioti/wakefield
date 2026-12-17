@@ -81,6 +81,31 @@ test("desktop protocol validation still rejects malformed or unsupported platfor
   }
 });
 
+test("daemon identity errors report the CLI diagnostic or timeout", async () => {
+  const failed = new CodexDesktopController({
+    execFileImpl: async () => {
+      throw Object.assign(new Error("Command failed: codex app-server daemon version"), {
+        stderr: "Error: control socket refused the connection\nMore diagnostics"
+      });
+    }
+  });
+  await assert.rejects(failed.readDaemonInfo(), {
+    code: "daemon-identity-unavailable",
+    message: "Could not identify the Codex daemon: Error: control socket refused the connection"
+  });
+
+  const slow = new CodexDesktopController({
+    connectTimeoutMs: 1500,
+    execFileImpl: async () => {
+      throw Object.assign(new Error("Command failed"), { killed: true, signal: "SIGTERM" });
+    }
+  });
+  await assert.rejects(slow.readDaemonInfo(), {
+    code: "daemon-identity-unavailable",
+    message: "Could not identify the Codex daemon: app-server daemon version timed out after 1500 ms"
+  });
+});
+
 test("desktop controller recovers a stale control socket by starting the managed daemon", async () => {
   await withControlSocket(async (socketPath) => {
     const version = "0.147.0-alpha.1.2";

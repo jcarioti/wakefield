@@ -1,3 +1,4 @@
+import { recoverOrphanedCodexWriter } from "../packages/connector-shared/src/codex-orphan-recovery.mjs";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import net from "node:net";
@@ -13,7 +14,7 @@ import { CodexDesktopController } from "../packages/connector-shared/src/codex-d
 const SOCKET_DIR = "codex-ipc";
 const DEFAULT_DEEP_LINK_WAKE_WAIT_MS = 30000;
 const DEFAULT_DEEP_LINK_WAKE_POLL_MS = 1000;
-const DEFAULT_DEEP_LINK_WAKE_REOPEN_MS = 6000;
+const DEFAULT_DEEP_LINK_WAKE_REOPEN_MS = 0;
 const DEFAULT_TURN_ACCEPTANCE_RECONCILE_MS = 30000;
 const execFileAsync = promisify(execFile);
 
@@ -113,8 +114,9 @@ export async function routePromptToCodex({
   if (!cwd) throw new Error("Codex dispatch needs a cwd.");
   if (!prompt || typeof prompt !== "string") throw new Error("Codex dispatch needs prompt text.");
 
-  if (mode === "desktop-controller") {
+  if (mode === "desktop-controller" || mode === "app-server") {
     return routePromptThroughDesktopController({
+      mode,
       threadId,
       cwd,
       prompt,
@@ -129,6 +131,7 @@ export async function routePromptToCodex({
     });
   }
 
+  const turnSettings = await readThreadTurnSettings({ threadId, logger });
   const ownsClient = client == null;
   const codexClient = client || new CodexIpcClient({ socketPath });
   try {
@@ -140,6 +143,7 @@ export async function routePromptToCodex({
         prompt,
         mode,
         permissions,
+        turnSettings,
         deepLinkWake,
         wakeThread,
         logger
@@ -192,6 +196,7 @@ export async function routePromptToCodex({
 }
 
 async function routePromptThroughDesktopController({
+  mode,
   threadId,
   cwd,
   prompt,
@@ -214,9 +219,7 @@ async function routePromptThroughDesktopController({
         cwd,
         text: prompt,
         permissions,
-        // Wakefield duties and inbox dispatches intentionally use Standard,
-        // even if the last human connector turn used Fast.
-        serviceTier: serviceTier === undefined ? null : serviceTier
+        ...(serviceTier === undefined ? {} : { serviceTier })
       });
     } catch (error) {
       if (!isTurnRequestTimeout(error)) throw error;
@@ -255,7 +258,7 @@ async function routePromptThroughDesktopController({
     }
     return {
       ...action,
-      mode: "desktop-controller",
+      mode,
       threadId,
       cwd
     };
@@ -270,12 +273,13 @@ async function routeWithClientWithWake(client, {
   prompt,
   mode,
   permissions,
+  turnSettings = null,
   deepLinkWake,
   wakeThread,
   logger
 }) {
   try {
-    return await routeWithClient(client, { threadId, cwd, prompt, mode, permissions });
+    return await routeWithClient(client, { threadId, cwd, prompt, mode, permissions, turnSettings });
   } catch (error) {
     if (!isMissingCodexIpcError(error) || !deepLinkWakeEnabled(deepLinkWake)) throw error;
   }
@@ -292,7 +296,7 @@ async function routeWithClientWithWake(client, {
 
   do {
     try {
-      const action = await routeWithClient(client, { threadId, cwd, prompt, mode, permissions });
+      const action = await routeWithClient(client, { threadId, cwd, prompt, mode, permissions, turnSettings });
       logger?.info?.(`Codex follower route recovered for ${threadId} after deep-link wake.`);
       return action;
     } catch (error) {
@@ -324,6 +328,7 @@ export async function wakeCodexThreadForFollower({
   logger = console,
   reason = "initial"
 }) {
+  if (reason === "initial" && !wakeThread) await recoverOrphanedCodexWriter({ threadId, logger });
   const wakeConfig = normalizeDeepLinkWake(deepLinkWake);
   const url = codexThreadDeepLink(threadId);
   const wakeVerb = reason === "retry" ? "re-opening" : "opening";
@@ -472,9 +477,9 @@ export class CodexIpcClient {
         clearTimeout(timeout);
         this.socket = socket;
         this.socketPath = resolvedSocketPath;
-        socket.on("data", (chunk) => this.#handleData(chunk));
-        socket.on("error", (error) => this.logger.error?.(`Codex IPC socket error: ${error.message}`));
-        socket.on("close", () => this.#handleClose());
+        socket.on("data", (chunk) => { if (this.socket === socket) this.#handleData(chunk); });
+        socket.on("error", (error) => { if (this.socket === socket) this.logger.error?.(`Codex IPC socket error: ${error.message}`); });
+        socket.on("close", () => { if (this.socket === socket) this.#handleClose(); });
         resolve();
       });
       socket.once("error", (error) => {
@@ -509,18 +514,21 @@ export class CodexIpcClient {
     );
   }
 
-  async startThreadFollowerTurn({ conversationId, cwd, text, permissions = null }) {
+  async startThreadFollowerTurn({ conversationId, cwd, text, permissions = null, model = undefined, reasoningEffort = undefined }) {
     return this.request(
       "thread-follower-start-turn",
       {
         conversationId,
-        turnStartParams: {
+        turnStart: { request: {
+          threadId: conversationId,
           cwd,
           input: createTextInput(text),
+          ...(model === undefined ? {} : { model }),
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
           ...normalizePermissions(permissions)
-        }
+        } }
       },
-      { version: 1 }
+      { version: 2 }
     );
   }
 
@@ -601,9 +609,9 @@ export class CodexIpcClient {
   }
 }
 
-async function routeWithClient(client, { threadId, cwd, prompt, mode, permissions }) {
+async function routeWithClient(client, { threadId, cwd, prompt, mode, permissions, turnSettings = null }) {
   if (mode === "steer") return action("steer", await steer(client, threadId, cwd, prompt));
-  if (mode === "start") return action("start", await start(client, threadId, cwd, prompt, permissions));
+  if (mode === "start") return action("start", await start(client, threadId, cwd, prompt, permissions, turnSettings));
   if (mode !== "auto" && mode !== "ipc") throw new Error(`Unsupported Codex dispatch mode: ${mode}`);
 
   try {
@@ -613,8 +621,11 @@ async function routeWithClient(client, { threadId, cwd, prompt, mode, permission
   }
 
   try {
-    return action("start", await start(client, threadId, cwd, prompt, permissions));
+    return action("start", await start(client, threadId, cwd, prompt, permissions, turnSettings));
   } catch (error) {
+    // Duties defer explicitly when the task cannot accept a new turn. Do not
+    // turn that recoverable state into a second steer attempt.
+    if (error?.code === "active-turn-pending") throw error;
     if (!isActiveTurnError(error)) throw error;
   }
 
@@ -625,8 +636,20 @@ function steer(client, threadId, cwd, prompt) {
   return client.steerThreadFollowerTurn({ conversationId: threadId, cwd, text: prompt });
 }
 
-function start(client, threadId, cwd, prompt, permissions) {
-  return client.startThreadFollowerTurn({ conversationId: threadId, cwd, text: prompt, permissions });
+function start(client, threadId, cwd, prompt, permissions, turnSettings = null) {
+  return client.startThreadFollowerTurn({ conversationId: threadId, cwd, text: prompt, permissions, ...turnSettings });
+}
+
+async function readThreadTurnSettings({ threadId, logger = console }) {
+  const controller = new CodexDesktopController({ requireDesktopOwnership: false, logger });
+  try {
+    return await controller.readThreadSettings({ threadId });
+  } catch (error) {
+    logger?.debug?.(`Could not read live Codex thread settings for ${threadId}; leaving turn settings inherited: ${error.message}`);
+    return null;
+  } finally {
+    controller.disconnect?.();
+  }
 }
 
 function action(actionName, result) {
@@ -743,7 +766,7 @@ async function openCodexDeepLink(url, { command, args }) {
     throw new Error("Codex deep-link wake is enabled, but no open command is configured for this platform.");
   }
   const commandArgs = args == null
-    ? [url]
+    ? (process.platform === "darwin" && command === "/usr/bin/open" ? ["-g", url] : [url])
     : args.map((arg) => arg === "{url}" ? url : arg);
   await execFileAsync(command, commandArgs, { timeout: 10000 });
 }
