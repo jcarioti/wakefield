@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { ActivityType } from "discord.js";
 import {
+  startCodexPresenceMonitor,
   createPresenceMonitorState,
   discordPresenceData,
   pollCodexPresence,
@@ -190,4 +191,28 @@ test("pollCodexPresence sets idle during compaction and keeps it through the hol
       activities: []
     }
   ]);
+});
+
+test('slow presence scans never overlap and stopping does not schedule another scan', async () => {
+  let finish;
+  let calls = 0;
+  const timers = [];
+  const stop = startCodexPresenceMonitor({
+    targets: [{ threadId: 'slow' }],
+    pollPresence: () => { calls++; return new Promise(resolve => { finish = resolve; }); },
+    schedule: callback => { timers.push(callback); return timers.length; },
+    cancel() {}
+  });
+  assert.equal(calls, 1);
+  assert.equal(timers.length, 0);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timers.length, 1);
+  void timers.shift()();
+  assert.equal(calls, 2);
+  assert.equal(timers.length, 0);
+  stop();
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timers.length, 0);
 });

@@ -1,6 +1,45 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
+
+const TAIL_BYTES = 4 * 1024 * 1024;
+
+// Read a bounded suffix first. Only use it when it includes the history the
+// caller needs; otherwise stream the snapshot without allocating one huge string.
+async function withRolloutEntries(rolloutPath, tailIsEnough, consume) {
+  const file = await fs.open(rolloutPath, "r");
+  try {
+    const { size } = await file.stat();
+    if (!size) return await consume([]);
+    const start = Math.max(0, size - TAIL_BYTES);
+    const buffer = Buffer.alloc(size - start);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
+    const suffix = buffer.subarray(0, bytesRead);
+    // Discard the partial first record before decoding (including split UTF-8).
+    const boundary = start ? suffix.indexOf(10) : -1;
+    const text = start ? (boundary < 0 ? "" : suffix.subarray(boundary + 1).toString("utf8")) : suffix.toString("utf8");
+    const entries = text.split("\n").flatMap(parseEntry);
+    if (!start || tailIsEnough(entries)) return await consume(entries);
+    const stream = file.createReadStream({ start: 0, end: size - 1, autoClose: false });
+    const lines = createInterface({ input: stream, crlfDelay: Infinity });
+    async function* entriesFromLines() {
+      for await (const line of lines) yield* parseEntry(line);
+    }
+    try {
+      return await consume(entriesFromLines());
+    } finally {
+      lines.close();
+      stream.destroy();
+    }
+  } finally {
+    await file.close();
+  }
+}
+
+function parseEntry(line) {
+  try { return [JSON.parse(line)]; } catch { return []; }
+}
 
 export async function findThreadRolloutPath(threadId, {
   codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex")
@@ -18,24 +57,22 @@ export async function findTurnForPrompt({
   afterTimestamp = null
 } = {}) {
   if (!rolloutPath || !prompt) return null;
-  let text;
+  const after = afterTimestamp ? Date.parse(afterTimestamp) : null;
   try {
-    text = await fs.readFile(rolloutPath, "utf8");
+    return await withRolloutEntries(rolloutPath,
+      (entries) => Number.isFinite(after) && entries.some((entry) => Date.parse(entry.timestamp) < after),
+      async (entries) => {
+        return await findPromptInEntries(entries, prompt, after);
+      });
   } catch {
     return null;
   }
+}
 
-  const after = afterTimestamp ? Date.parse(afterTimestamp) : null;
+async function findPromptInEntries(entries, prompt, after) {
   let acceptedAt = null;
   let turnId = null;
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
+  for await (const entry of entries) {
     const timestamp = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
     if (Number.isFinite(after) && Number.isFinite(timestamp) && timestamp < after) continue;
     if (!containsPrompt(entry, prompt)) continue;
@@ -101,27 +138,21 @@ export async function waitForTurnCompletion({
 }
 
 export async function readTurnStatus({ rolloutPath, turnId, stopOnToolCallEnd = [] }) {
-  let text;
   try {
-    text = await fs.readFile(rolloutPath, "utf8");
+    return await withRolloutEntries(rolloutPath,
+      (entries) => entries.some((entry) => entry.type === "event_msg" && entry.payload?.type === "task_started" && entry.payload.turn_id === turnId),
+      (entries) => turnStatusFromEntries(entries, turnId, stopOnToolCallEnd));
   } catch (error) {
     return { completed: false, reason: error?.code || "read-failed" };
   }
+}
 
+async function turnStatusFromEntries(entries, turnId, stopOnToolCallEnd) {
   let lastAgentMessage = null;
   let contextCompacted = false;
   let inTargetTurn = false;
   const toolCallMatchers = normalizeToolCallMatchers(stopOnToolCallEnd);
-  for (const line of text.split("\n")) {
-    if (!line.trim()) {
-      continue;
-    }
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
+  for await (const entry of entries) {
     const payload = entry.payload || {};
     if (payload.type === "agent_message" && typeof payload.message === "string") {
       lastAgentMessage = payload.message;
@@ -172,14 +203,30 @@ export async function readTurnStatus({ rolloutPath, turnId, stopOnToolCallEnd = 
   return { completed: false, reason: "not-complete", turnId, contextCompacted };
 }
 
-export async function readLatestThreadStatus({ rolloutPath }) {
-  let text;
+export async function readLatestThreadStatus({ rolloutPath, includeCompactionHistory = true }) {
   try {
-    text = await fs.readFile(rolloutPath, "utf8");
+    return await withRolloutEntries(rolloutPath, (entries) => {
+      if (!includeCompactionHistory) return entries.some(entry =>
+        entry.type === "event_msg" && entry.payload?.type === "task_started");
+      // Preserve the historical lastContextCompactedAt field too. A start,
+      // compaction, then another start makes earlier history irrelevant.
+      let started = false;
+      let compacted = false;
+      return entries.some((entry) => {
+        if (entry.type === "event_msg" && entry.payload?.type === "task_started") {
+          if (compacted) return true;
+          started = true;
+        }
+        if (started && (entry.type === "compacted" || entry.payload?.type === "context_compacted")) compacted = true;
+        return false;
+      });
+    }, (entries) => latestStatusFromEntries(entries, rolloutPath));
   } catch (error) {
     return { active: false, reason: error?.code || "read-failed", rolloutPath };
   }
+}
 
+async function latestStatusFromEntries(entries, rolloutPath) {
   let status = {
     active: false,
     reason: "no-turn",
@@ -192,17 +239,7 @@ export async function readLatestThreadStatus({ rolloutPath }) {
     lastEventAt: null
   };
 
-  for (const line of text.split("\n")) {
-    if (!line.trim()) {
-      continue;
-    }
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
+  for await (const entry of entries) {
     const payload = entry.payload || {};
     if (entry.type === "event_msg" && payload.type === "task_started" && payload.turn_id) {
       status = {

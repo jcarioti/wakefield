@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import { findThreadRolloutPath, readLatestThreadStatus } from "@wakefield/connector-shared/codex-rollout-watch.mjs";
 import { ActivityType } from "discord.js";
 
@@ -26,7 +27,10 @@ export function startCodexPresenceMonitor({
   client,
   targets = [],
   presence = {},
-  logger = console
+  logger = console,
+  pollPresence = pollCodexPresence,
+  schedule = setTimeout,
+  cancel = clearTimeout
 } = {}) {
   const options = normalizePresenceOptions(presence);
   if (!options.enabled || targets.length === 0) {
@@ -34,16 +38,22 @@ export function startCodexPresenceMonitor({
   }
 
   const monitorState = createPresenceMonitorState();
-  const poll = () => {
-    pollCodexPresence({ client, targets, presence: options, monitorState, logger }).catch((error) => {
+  let stopped = false;
+  let timer = null;
+  const poll = async () => {
+    try {
+      await pollPresence({ client, targets, presence: options, monitorState, logger });
+    } catch (error) {
       logger.warn?.(`Discord presence monitor failed: ${error.message}`);
-    });
+    } finally {
+      // Schedule after completion: slow disk/history reads must never overlap.
+      if (!stopped) timer = schedule(poll, options.pollMs);
+    }
   };
-
-  poll();
-  const interval = setInterval(poll, options.pollMs);
+  void poll();
   return () => {
-    clearInterval(interval);
+    stopped = true;
+    if (timer !== null) cancel(timer);
   };
 }
 
@@ -76,7 +86,18 @@ export async function pollCodexPresence({
       continue;
     }
 
-    const status = await readLatestThreadStatus({ rolloutPath });
+    const stat = await fs.stat(rolloutPath);
+    const fingerprint = `${rolloutPath}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    let status = targetState.status;
+    if (!status || targetState.fingerprint !== fingerprint) {
+      status = await readLatestThreadStatus({ rolloutPath, includeCompactionHistory: false });
+      // Keep observed compaction timing without rescanning historical gigabytes.
+      if (!status.lastContextCompactedAt && targetState.status?.rolloutPath === rolloutPath) {
+        status.lastContextCompactedAt = targetState.status.lastContextCompactedAt;
+      }
+      targetState.status = status;
+      targetState.fingerprint = fingerprint;
+    }
     targetStatuses.push({
       targetId: targetKey,
       ...status

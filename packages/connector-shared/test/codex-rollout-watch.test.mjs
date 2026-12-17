@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { constants } from "node:buffer";
 import {
   findTurnForPrompt,
   findThreadRolloutPath,
@@ -10,6 +11,52 @@ import {
   readTurnStatus,
   waitForTurnCompletion
 } from "../src/codex-rollout-watch.mjs";
+
+test("bounded tail handles rollouts larger than Node's string limit", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-large-rollout-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const rolloutPath = path.join(root, "rollout.jsonl");
+  const file = await fs.open(rolloutPath, "w");
+  try {
+    // Sparse prefix: the test must not allocate or read a 512 MB string.
+    await file.truncate(constants.MAX_STRING_LENGTH + 1024);
+    const records = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: "prior" } },
+      { type: "compacted", timestamp: "2026-09-13T12:00:00Z" },
+      { type: "event_msg", timestamp: "2026-09-13T12:01:00Z", payload: { type: "task_started", turn_id: "recent" } },
+      { timestamp: "2026-09-13T12:02:00Z", payload: { text: "unique prompt 🐟", turn_id: "recent" } },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: "recent", last_agent_message: "done" } }
+    ];
+    await file.write("\n" + records.map(JSON.stringify).join("\n"), constants.MAX_STRING_LENGTH + 1024, "utf8");
+  } finally { await file.close(); }
+  assert.equal((await readTurnStatus({ rolloutPath, turnId: "recent" })).completed, true);
+  const latest = await readLatestThreadStatus({ rolloutPath });
+  assert.equal(latest.reason, "task_complete");
+  assert.equal(latest.lastContextCompactedAt, "2026-09-13T12:00:00Z");
+  assert.equal((await findTurnForPrompt({ rolloutPath, prompt: "unique prompt 🐟", afterTimestamp: "2026-09-13T12:01:30Z" })).turnId, "recent");
+});
+
+test("streams older turns and starts outside the tail without losing compaction", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-old-rollout-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const rolloutPath = path.join(root, "rollout.jsonl");
+  const record = (payload, timestamp = "2026-09-13T12:00:00Z") => JSON.stringify({ type: "event_msg", timestamp, payload }) + "\n";
+  await fs.writeFile(rolloutPath,
+    record({ type: "task_started", turn_id: "old" }) +
+    record({ text: "old prompt", turn_id: "old" }) +
+    record({ type: "task_complete", turn_id: "old" }) +
+    record({ type: "task_started", turn_id: "long" }) +
+    record({ type: "context_compacted" }) +
+    (JSON.stringify({ padding: "x".repeat(1024) }) + "\n").repeat(5000) +
+    record({ type: "task_complete", turn_id: "long" }) + "{partial");
+  assert.equal((await readTurnStatus({ rolloutPath, turnId: "old" })).completed, true);
+  assert.equal((await readTurnStatus({ rolloutPath, turnId: "long" })).contextCompacted, true);
+  assert.equal((await findTurnForPrompt({ rolloutPath, prompt: "old prompt" })).turnId, "old");
+  const latest = await readLatestThreadStatus({ rolloutPath });
+  assert.equal(latest.turnId, "long");
+  assert.equal(latest.reason, "task_complete");
+  assert.equal(latest.lastContextCompactedAt, "2026-09-13T12:00:00Z");
+});
 
 test("findThreadRolloutPath discovers the newest matching rollout", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-rollout-test-"));
@@ -217,4 +264,20 @@ test("waitForTurnCompletion ignores outbound tool calls before the target turn s
   assert.equal(status.completed, true);
   assert.equal(status.reason, "task_complete");
   assert.equal(status.outboundToolCallEnded, undefined);
+});
+
+test('presence status uses recent tail without requiring historical compaction', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wf-presence-tail-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const rolloutPath = path.join(root, 'rollout.jsonl');
+  const record = payload => JSON.stringify({ type: 'event_msg', timestamp: '2026-01-01T00:00:00Z', payload }) + '\n';
+  await fs.writeFile(rolloutPath, record({ type: 'task_started', turn_id: 'old' }) +
+    record({ type: 'context_compacted' }) +
+    (JSON.stringify({ padding: 'x'.repeat(1024) }) + '\n').repeat(5000) +
+    record({ type: 'task_started', turn_id: 'new' }) + record({ type: 'task_complete', turn_id: 'new' }));
+  const recent = await readLatestThreadStatus({ rolloutPath, includeCompactionHistory: false });
+  assert.equal(recent.reason, 'task_complete');
+  assert.equal(recent.turnId, 'new');
+  assert.equal(recent.lastContextCompactedAt, null);
+  assert.equal((await readLatestThreadStatus({ rolloutPath })).lastContextCompactedAt, '2026-01-01T00:00:00Z');
 });
