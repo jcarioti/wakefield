@@ -203,8 +203,8 @@ export async function runSelfTest({
       }).then((item) => item.json());
       steps.push(check(
         "http-managed-connector-init-config-api",
-        managedInit.ok && managedInit.skipped === "exists",
-        managedInit.skipped || "not skipped"
+        managedInit.ok && (managedInit.skipped === "exists" || managedInit.action === "migrate-app-follower"),
+        managedInit.skipped || managedInit.action || "not skipped"
       ));
 
       const managedMcp = await fetch(`http://${address.address}:${address.port}/managed-connectors/self-test-discord-codex/mcp/install`, {

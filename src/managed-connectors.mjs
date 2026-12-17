@@ -14,6 +14,8 @@ import { connectorSkill, connectorSkillPrompt } from "./connector-skills.mjs";
 import { sameCodexPermissions } from "./codex-permissions.mjs";
 import { formatCodexMcpReload, reloadCodexMcpServers } from "./codex-mcp-reload.mjs";
 import { upsertContact } from "./contacts.mjs";
+import { probeCodexTarget } from "../packages/connector-shared/src/codex-router.mjs";
+import { SpectrumDeliveryQueue } from "../packages/imessage-spectrum/src/spectrum-delivery-queue.mjs";
 import { loadConnectorConfig as loadImessageConnectorConfig } from "../packages/imessage-spectrum/src/config.mjs";
 import {
   listPhotonProjectUsers,
@@ -200,7 +202,7 @@ export async function managedConnectorStatus(id, {
   });
   const launchAgent = await managedConnectorLaunchAgentStatus(id, { home, launchAgentsPath });
   const health = includeLiveHealth && config.enabled
-    ? await inspectManagedConnectorHealth(adapter, { connectorConfig, launchAgent, now })
+    ? await inspectManagedConnectorHealth(adapter, { config, connectorConfig, now })
     : null;
   const checks = [
     ...packageInspection.checks,
@@ -603,13 +605,13 @@ export async function initializeManagedConnectorConfig(id, {
   const exists = await pathExists(config.configPath);
   if (exists && !overwrite) {
     const raw = await readJson(config.configPath, {});
-    const migrated = migrateConnectorConfigToDesktopController(raw, {
+    const migrated = migrateConnectorConfigToAppFollower(raw, {
       connectorId: adapter.connectorId
     });
     if (migrated.changed) await writeJson(config.configPath, migrated.config);
     return {
       ok: true,
-      action: "migrate-desktop-controller",
+      action: "migrate-app-follower",
       changed: migrated.changed,
       skipped: migrated.changed ? null : "exists",
       path: config.configPath,
@@ -630,8 +632,8 @@ export async function initializeManagedConnectorConfig(id, {
 }
 
 export function formatManagedConnectorConfigInit(result) {
-  if (result.action === "migrate-desktop-controller" && result.changed) {
-    return `Migrated managed connector to desktop-controller: ${result.path}`;
+  if (result.action === "migrate-app-follower" && result.changed) {
+    return `Migrated managed connector to the ChatGPT app follower: ${result.path}`;
   }
   if (result.skipped === "exists") return `Managed connector config already exists: ${result.path}`;
   return `Wrote managed connector config: ${result.path}`;
@@ -673,7 +675,7 @@ export async function retargetManagedConnectorConfigs({
         displayName: agent.name || target.displayName || targetId,
         threadId: agent.threadId,
         cwd: agent.cwd,
-        routeMode: "desktop-controller",
+        routeMode: target.routeMode === "app-server" ? "app-server" : "follower-auto",
         ...(Object.prototype.hasOwnProperty.call(agent, "codexPermissions")
           ? { codexPermissions: agent.codexPermissions }
           : {})
@@ -1380,7 +1382,7 @@ function managedConnectorConfigTemplate(adapter, config, agent, settings, { home
     displayName: setting(settings, "displayName", agent.name || targetId),
     threadId: setting(settings, "threadId", agent.threadId),
     cwd: setting(settings, "cwd", agent.cwd),
-    routeMode: "desktop-controller",
+    routeMode: "follower-auto",
     codexPermissions: agent.codexPermissions || null
   };
   const eventLogPath = setting(settings, "eventLogPath", "");
@@ -1479,6 +1481,9 @@ function defaultCodexConnectorSettings(settings, connectorId = null) {
   const skillPrompt = setting(settings, "connectorSkillPrompt", connectorSkillPrompt(connectorId));
   return {
     ...(skillPrompt ? { connectorSkillPrompt: skillPrompt } : {}),
+    deepLinkWake: {
+      enabled: true
+    },
     requestTimeoutMs: numberSetting(settings, "requestTimeoutMs", 30000),
     connectTimeoutMs: numberSetting(settings, "connectTimeoutMs", 10000),
     lockTimeoutMs: numberSetting(settings, "lockTimeoutMs", 45000),
@@ -1493,19 +1498,19 @@ function defaultCodexConnectorSettings(settings, connectorId = null) {
   };
 }
 
-function migrateConnectorConfigToDesktopController(raw, { connectorId = null } = {}) {
+function migrateConnectorConfigToAppFollower(raw, { connectorId = null } = {}) {
   const source = raw && typeof raw === "object" ? raw : {};
   const targets = Array.isArray(source.targets)
-    ? source.targets.map((target) => ({ ...target, routeMode: "desktop-controller" }))
+    ? source.targets.map((target) => ({
+      ...target,
+      routeMode: target.routeMode === "app-server" ? "app-server" : "follower-auto"
+    }))
     : [];
   const codex = { ...(source.codex || {}) };
   delete codex.appServer;
-  delete codex.deepLinkWake;
-  codex.desktopController = {
-    ...defaultCodexConnectorSettings({}, connectorId).desktopController,
-    ...(codex.desktopController || {}),
-    requireDesktopOwnership: true,
-    requireRemoteControlConnected: false
+  codex.deepLinkWake = {
+    enabled: true,
+    ...(codex.deepLinkWake && typeof codex.deepLinkWake === "object" ? codex.deepLinkWake : {})
   };
   const config = {
     ...source,
@@ -2173,21 +2178,58 @@ function managedConnectorSmokePlan(adapter, status, kind) {
   };
 }
 
-async function inspectManagedConnectorHealth(adapter, { connectorConfig, now = new Date() } = {}) {
-  if (adapter.id === "imessage-spectrum") {
-    const bridge = await spectrumBridgeStatus(connectorConfig.spectrum?.ipcSocketPath);
-    const status = bridge.ok ? bridge.warning ? "warning" : "connected" : "degraded";
+export async function managedImessageRelayHealth({ home = appHome(), now = new Date(), probe } = {}) {
+  const configs = await loadManagedConnectorConfigs({ home });
+  const config = configs.find(({ adapter, enabled }) => adapter === "imessage-spectrum" && enabled);
+  if (!config) return null;
+  const adapter = managedConnectorAdapter(config.adapter);
+  const connectorConfig = await inspectConnectorConfig(adapter, config, { now });
+  return inspectManagedConnectorHealth(adapter, { config, connectorConfig, now, probe });
+}
+
+async function inspectManagedConnectorHealth(adapter, { config, connectorConfig, now = new Date(), probe } = {}) {
+  if (adapter.id !== "imessage-spectrum") return null;
+  const [bridge, dispatch] = await Promise.all([
+    spectrumBridgeStatus(connectorConfig.spectrum?.ipcSocketPath),
+    inspectImessageDispatch(config.configPath, { probe })
+  ]);
+  const ok = bridge.ok && dispatch.ok;
+  const detail = [
+    ...(bridge.ok ? [] : [`Spectrum: ${bridge.detail}`]),
+    ...(dispatch.ok ? [] : [`Codex: ${dispatch.detail}`])
+  ].join(" / ") || `Spectrum ${bridge.detail}. ${dispatch.detail}.`;
+  return {
+    id: "imessage-relay",
+    ok,
+    status: ok ? bridge.warning ? "warning" : "connected" : "degraded",
+    detail,
+    warning: bridge.warning || null,
+    dispatch,
+    checkedAt: now.toISOString(),
+    check: check("iMessage relay", ok, detail)
+  };
+}
+
+export async function inspectImessageDispatch(configPath, { probe = probeCodexTarget } = {}) {
+  try {
+    const config = await loadImessageConnectorConfig({ configPath, required: true });
+    if (!config.targets.length) throw new Error("No Codex destination is configured.");
+    const queue = new SpectrumDeliveryQueue({ queuePath: config.imessage.spectrum.deliveryQueuePath });
+    const [pending, destinations] = await Promise.all([
+      queue.pending(),
+      Promise.all(config.targets.map((target) => probe({ target, codex: config.codex })))
+    ]);
+    const transportFailure = destinations.find((destination) => !destination.ok);
+    const failed = pending.find(({ lastError }) => lastError && lastError.code !== "active-turn-pending");
+    const detail = transportFailure?.detail || failed?.lastError.message || destinations[0].detail;
     return {
-      id: "spectrum-bridge",
-      ok: bridge.ok,
-      status,
-      detail: bridge.detail,
-      warning: bridge.warning || null,
-      checkedAt: now.toISOString(),
-      check: check("live bridge", bridge.ok, bridge.detail)
+      ok: !transportFailure && !failed,
+      detail: `${firstLine(detail)} (${pending.length} queued)`,
+      pending: pending.length
     };
+  } catch (error) {
+    return { ok: false, detail: firstLine(error.message), pending: null };
   }
-  return null;
 }
 
 async function spectrumBridgeStatus(ipcSocketPath) {

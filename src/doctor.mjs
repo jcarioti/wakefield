@@ -6,6 +6,7 @@ import { hooksStatus, wakefieldHookCommand } from "./hook-manager.mjs";
 import { listAgents, loadAgent } from "./profile.mjs";
 import { pathExists } from "./json-store.mjs";
 import { wakefieldSkillsStatus } from "./skills.mjs";
+import { managedImessageRelayHealth } from "./managed-connectors.mjs";
 import { probeCodexDesktopController } from "../packages/connector-shared/src/codex-desktop-controller.mjs";
 
 export async function doctor({
@@ -25,7 +26,9 @@ export async function doctor({
     ...(codexHomePath ? { sessionsPath: path.join(codexHomePath, "sessions") } : {})
   });
   const desktopController = await desktopControllerProbe();
+  const imessageRelay = await managedImessageRelayHealth({ home });
   const checks = [];
+  if (imessageRelay) checks.push(imessageRelay.check);
 
   checks.push(check("Wakefield home", true, home));
   checks.push(check("App config", await pathExists(appConfigPath(home)), appConfigPath(home)));
@@ -126,7 +129,7 @@ function formatRuntimeDetail(runtime) {
     return `${runtime.socketPath}; initialize succeeded; follower protocol not tested`;
   }
   if (runtime.status === "unavailable") {
-    return `${runtime.reason}; ChatGPT desktop may be closed`;
+    return `Desktop follower socket unavailable (${runtime.reason})`;
   }
   return `${runtime.reason}; IPC initialize or access check failed`;
 }

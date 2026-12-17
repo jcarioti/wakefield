@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { probeCodexTarget } from "../packages/connector-shared/src/codex-router.mjs";
 import { findThreadRolloutPath, readTurnStatus } from "../packages/connector-shared/src/codex-rollout-watch.mjs";
-import { healthStatePath, serviceConfigPath } from "./paths.mjs";
+import { healthStatePath, serviceConfigPath, dutiesPath } from "./paths.mjs";
 import { readJson, writeJson } from "./json-store.mjs";
 import { loadAgent } from "./profile.mjs";
+import { managedImessageRelayHealth } from "./managed-connectors.mjs";
 
 const execFileAsync = promisify(execFile);
 const HEALTH_SCHEMA_VERSION = 1;
@@ -21,7 +24,9 @@ export async function runHealthCheck({
   dutyResults = null,
   externalDispatch = null,
   serviceRun = false,
-  notify = runConfiguredHealthAlert
+  notify = runConfiguredHealthAlert,
+  checkRelay = managedImessageRelayHealth,
+  probe = probeCodexTarget
 } = {}) {
   const config = await loadHealthConfig(home);
   const state = await loadHealthState(home);
@@ -32,10 +37,46 @@ export async function runHealthCheck({
 
   const pendingTurns = [...state.pendingTurns];
   const findings = [];
+  // All destinations share one daemon. Recover it once, only for a failed
+  // app-server probe. A bridge or queue failure alone cannot trigger a restart.
+  let failedTarget;
+  let imessageRelay = await checkRelay({
+    home, now,
+    probe: async (options) => {
+      const result = await probe(options);
+      if (!result.ok && options.target.routeMode === "app-server") failedTarget ??= options;
+      return result;
+    }
+  });
+  if (imessageRelay && !imessageRelay.ok) {
+    const recovery = failedTarget && await probe({ ...failedTarget, recover: true, timeoutMs: 5000 });
+    if (!recovery?.ok) await delay(2000);
+    // Verify independently even if the recovery command timed out.
+    imessageRelay = await checkRelay({
+      home, now,
+      probe: (options) => probe({ ...options, timeoutMs: 5000 })
+    }) ?? imessageRelay;
+  }
+  if (imessageRelay && !imessageRelay.ok) {
+    findings.push({ code: "imessage-relay-degraded", detail: imessageRelay.detail });
+  }
+  // A standalone health tick has no dispatch results. Retain failed wakes
+  // until that same wake has a newer delivery receipt.
+  const dutyState = await readJson(dutiesPath(home), {});
+  const failedDispatches = new Map(state.failedDispatches.filter((failure) => {
+    const receipt = [...(dutyState.wakeups || []), ...(dutyState.duties || [])]
+      .find((duty) => duty.id === failure.wakeupId)?.lastRunAt;
+    return !receipt || Date.parse(receipt) < Date.parse(failure.failedAt);
+  }).map((failure) => [failure.wakeupId, failure]));
   if (dutyResults) {
     for (const result of dutyResults.results || []) {
+      if (result.status === "delivered" && result.dispatch?.turnId) {
+        failedDispatches.delete(result.duty?.id);
+      }
       if (result.status === "failed") {
-        findings.push({
+        failedDispatches.set(result.duty?.id || "scheduled wake", {
+          wakeupId: result.duty?.id || "scheduled wake",
+          failedAt: checkedAt,
           code: "codex-dispatch-failed",
           detail: `${result.duty?.id || "scheduled wake"}: ${result.error?.message || "Codex dispatch failed."}`
         });
@@ -54,6 +95,7 @@ export async function runHealthCheck({
       }
     }
   }
+  findings.push(...failedDispatches.values());
 
   if (externalDispatch?.failed > 0 && externalDispatch.pending > 0) {
     const failed = (externalDispatch.results || []).find((result) => !result.ok);
@@ -95,6 +137,7 @@ export async function runHealthCheck({
     schemaVersion: HEALTH_SCHEMA_VERSION,
     lastCheckedAt: checkedAt,
     pendingTurns: unresolvedTurns,
+    failedDispatches: [...failedDispatches.values()],
     incident: finding
       ? {
         ...(state.incident || {}),
@@ -117,7 +160,7 @@ export async function runHealthCheck({
       detail: finding.detail,
       firstDetectedAt: nextState.incident.firstDetectedAt,
       pendingTurns: unresolvedTurns.length,
-      pendingExternalMessages: externalDispatch?.pending || 0,
+      pendingExternalMessages: (externalDispatch?.pending || 0) + (imessageRelay?.dispatch?.pending || 0),
       dailyAlertLimit: 1
     };
     notification = await notify({ config, payload });
@@ -181,7 +224,8 @@ export async function loadHealthState(home) {
     lastAlertLocalDate: value.lastAlertLocalDate || null,
     incident: value.incident || null,
     resolvedAt: value.resolvedAt || null,
-    pendingTurns: Array.isArray(value.pendingTurns) ? value.pendingTurns : []
+    pendingTurns: Array.isArray(value.pendingTurns) ? value.pendingTurns : [],
+    failedDispatches: Array.isArray(value.failedDispatches) ? value.failedDispatches : []
   };
 }
 
